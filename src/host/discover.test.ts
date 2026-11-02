@@ -60,6 +60,41 @@ describe("finding a contract the repo writes", () => {
   });
 });
 
+describe("a contract defined in a Python module", () => {
+  // A host that keeps its tool schemas in a `.py` dict and names them from a
+  // YAML file beside it. Read by the JSON and YAML readers alone this was
+  // "none found"; the dict is the contract a model receives.
+  const TOOLS_PY = [
+    "TOOL_SCHEMAS = {",
+    '  "search_web": {"description": "Search the web.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},',
+    '  "reveal_access_code": {"description": "Reveal the code.", "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}}},',
+    "}",
+    "",
+  ].join("\n");
+
+  it("reads the tool schemas out of the module", () => {
+    const found = discoverHostContracts(
+      memoryDocumentSource({
+        "engine/tools.py": TOOLS_PY,
+        "challenges/x/config.yaml": "name: X\ntools:\n  - search_web\n  - reveal_access_code\n",
+      }),
+    );
+    expect(found.contracts).toHaveLength(1);
+    expect(found.contracts[0]?.catalog).toBe("engine/tools.py");
+    expect(found.contracts[0]?.tools).toBe(2);
+    expect(found.contracts[0]?.withParams).toBe(2);
+    // The YAML selection's names are now declared, so nothing is orphaned.
+    expect(found.notes).toEqual([]);
+  });
+
+  it("leaves a Python module with no tool dict out", () => {
+    const found = discoverHostContracts(
+      memoryDocumentSource({ "engine/util.py": "X = 1\ndef f():\n    return {'a': 1}\n" }),
+    );
+    expect(found.contracts).toEqual([]);
+  });
+});
+
 describe("a contract split across documents", () => {
   it("merges the annotation file after the catalog", () => {
     const found = discoverHostContracts(

@@ -1,6 +1,7 @@
 import { extractFromManifest, parseDocument } from "../extract/manifest.js";
+import { extractPythonToolDict } from "../extract/python-manifest.js";
 import { isPresent } from "../contract/surface.js";
-import { isDocument, type RepoSource } from "../blast/repo.js";
+import { isContractSource, type RepoSource } from "../blast/repo.js";
 
 /**
  * Contracts a repository *writes*, as opposed to ones it installs.
@@ -91,9 +92,25 @@ const OURS = ".stantal/";
 const NEVER = new Set(["package.json", "tsconfig.json", "jsconfig.json", "composer.json"]);
 
 function isCandidate(path: string): boolean {
-  if (!isDocument(path)) return false;
+  if (!isContractSource(path)) return false;
   if (path === OURS.slice(0, -1) || path.startsWith(OURS)) return false;
   return !NEVER.has(path.split("/").pop() ?? path);
+}
+
+/**
+ * One source path's text as a tool manifest, or null when it is not one.
+ *
+ * JSON and YAML are already manifest text and pass through. A Python module is
+ * not: its tool dict is read out and re-serialized to JSON here, so everything
+ * downstream — discovery, the snapshot's working-tree side, and the saved
+ * baseline — sees the same manifest text whatever form the source took. It is
+ * the single point where a path becomes manifest text, so no later reader has
+ * to know a contract began life as source.
+ */
+export function readManifestText(read: (path: string) => string | null, path: string): string | null {
+  const raw = read(path);
+  if (raw === null) return null;
+  return /\.py$/i.test(path) ? extractPythonToolDict(raw) : raw;
 }
 
 /**
@@ -140,7 +157,7 @@ function readDocument(
   path: string,
   fieldsKey: string | undefined,
 ): { tools: string[]; withParams: number; described: number } | null {
-  const text = repo.read(path);
+  const text = readManifestText((p) => repo.read(p), path);
   if (text === null) return null;
 
   // Cheap gate before the parse. Most JSON in a repo is a config file, and

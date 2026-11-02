@@ -77,6 +77,18 @@ const SKIP_DIRECTORIES = new Set([
   ".turbo",
   ".cache",
   "vendor",
+  // Python caches and virtualenvs. Added when discovery learned to read tool
+  // schemas out of a `.py` module: without these a committed venv or a
+  // `__pycache__` would turn the `.py` walk into a scan of every installed
+  // package's source.
+  "__pycache__",
+  ".venv",
+  "venv",
+  ".tox",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".ruff_cache",
+  "site-packages",
 ]);
 
 /**
@@ -249,6 +261,21 @@ export function isDocument(path: string): boolean {
 }
 
 /**
+ * A file contract discovery considers, beyond the serialized documents.
+ *
+ * Besides JSON and YAML, a host sometimes keeps its model-facing tool schemas
+ * in source: a Python module with a dict of tool name to descriptor. That dict
+ * is the contract a model receives, so discovery reads it the same as a
+ * serialized one, by brace-matching the literal and parsing it, never by
+ * running the module. Kept separate from `isDocument`, which stays "a
+ * serialized document", so the callers that want only JSON or YAML are
+ * unchanged.
+ */
+export function isContractSource(path: string): boolean {
+  return isDocument(path) || /\.py$/i.test(path);
+}
+
+/**
  * Every JSON or YAML document in the repo, for contract discovery.
  *
  * Descends into dot directories, which Layer 3 skips. A host writes its
@@ -262,7 +289,7 @@ export function isDocument(path: string): boolean {
  */
 export function fsJsonSource(root: string): RepoSource {
   return sourceOver(root, {
-    keep: (name) => isDocument(name) && !GENERATED_FILES.has(name),
+    keep: (name) => isContractSource(name) && !GENERATED_FILES.has(name),
     dotDirectories: true,
   });
 }
@@ -274,7 +301,7 @@ export function fsJsonSource(root: string): RepoSource {
  * purpose. Discovery reads YAML, so a test of it needs the walk it really gets.
  */
 export function memoryDocumentSource(files: Record<string, string>): RepoSource {
-  const keep = (path: string) => isDocument(path) && !GENERATED_FILES.has(path.split("/").pop() ?? path);
+  const keep = (path: string) => isContractSource(path) && !GENERATED_FILES.has(path.split("/").pop() ?? path);
   return { ...memoryRepoSource(files), files: () => Object.keys(files).filter(keep).sort() };
 }
 

@@ -2,7 +2,7 @@ import { buildManifestReport } from "../report.js";
 import type { Report } from "../report.js";
 import type { Judge } from "../prose/judge.js";
 import { gitIgnored, type RepoSource } from "../blast/repo.js";
-import { discoverHostContracts, type Discovery, type HostContract } from "./discover.js";
+import { discoverHostContracts, readManifestText, type Discovery, type HostContract } from "./discover.js";
 import { baselinePath, loadBaseline, readBaselineMeta, saveBaseline } from "./baseline.js";
 
 /**
@@ -73,7 +73,7 @@ export async function snapshotHostContracts(options: SnapshotOptions): Promise<S
     const now: { text: string; origin: string }[] = [];
     let missing: string | null = null;
     for (const path of contract.sources) {
-      const text = options.repo.read(path);
+      const text = readManifestText((p) => options.repo.read(p), path);
       if (text === null) {
         missing = `${path} could not be read`;
         break;
@@ -166,7 +166,7 @@ export function saveSnapshots(
     // orphan the one that was being watched.
     const contract = alignToBaseline(root, found);
     try {
-      const written = saveBaseline(root, contract, (path) => repo.read(path));
+      const written = saveBaseline(root, contract, (path) => readManifestText((p) => repo.read(p), path));
       return { contract, path: written.path, error: null };
     } catch (error) {
       return { contract, path: null, error: error instanceof Error ? error.message : String(error) };
