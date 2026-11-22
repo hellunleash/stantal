@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { AGENTS, serverEntry, type AgentTarget } from "./agents.js";
 import { packageDirectory } from "../testkit.js";
@@ -55,7 +55,7 @@ function onPath(binary: string): boolean {
  */
 export function detectAgents(directory: string): DetectedAgent[] {
   const found: DetectedAgent[] = [];
-  const here = resolve(directory);
+  const here = canonical(directory);
   const looked = nearestMarkedDirectory(here);
   for (const agent of AGENTS) {
     const marker = agent.markers.find((m) => existsSync(join(looked, m)) && countsFrom(looked, here, m));
@@ -76,12 +76,27 @@ export function detectAgents(directory: string): DetectedAgent[] {
   return marked.length > 0 ? marked : found;
 }
 
+/**
+ * One spelling for a folder, so two paths to it compare equal.
+ *
+ * git reports the real path. On macOS a temp folder is `/var/...`, which is a link
+ * to `/private/var/...`, and on Windows a profile can read in its short form, as `RUNNER~1`.
+ * Compared as written, the repository root was never found above either.
+ */
+function canonical(path: string): string {
+  try {
+    return realpathSync.native(resolve(path));
+  } catch {
+    return resolve(path);
+  }
+}
+
 /** The root of the git repository holding this directory, or null outside one. */
 export function repositoryRoot(directory: string): string | null {
   const run = spawnSync("git", ["-C", directory, "rev-parse", "--show-toplevel"], { encoding: "utf8", windowsHide: true });
   if (run.error !== undefined || run.status !== 0) return null;
   const root = (run.stdout ?? "").trim();
-  return root.length === 0 ? null : resolve(root);
+  return root.length === 0 ? null : canonical(root);
 }
 
 /**
@@ -123,7 +138,7 @@ function nearestMarkedDirectory(here: string): string {
  */
 export function installWarnings(directory: string, ignoresBriefing: boolean, configFile: string): string[] {
   const out: string[] = [];
-  const start = resolve(directory);
+  const start = canonical(directory);
   const root = repositoryRoot(start);
   if (root !== null && root !== start) {
     out.push(

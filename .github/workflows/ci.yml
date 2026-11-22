@@ -86,8 +86,10 @@ jobs:
               npm install --silent --no-audit --no-fund "$tarball"
               printed="$(npx --no-install stantal --version)"
             else
-              npx --yes pnpm@11 add "$tarball"
-              printed="$(npx --yes pnpm@11 exec stantal --version)"
+              # 10, not 11: pnpm 11 needs Node 22.13, and this runs on 20 as well.
+              # Both install through links, which is the case being checked.
+              npx --yes pnpm@10 add "$tarball"
+              printed="$(npx --yes pnpm@10 exec stantal --version)"
             fi
             echo "$manager: $printed"
             case "$printed" in
