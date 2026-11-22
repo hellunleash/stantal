@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, it, test, vi } from "vitest";
 import { createJudge, judgeFromEnv, parseAnswers } from "./judges.js";
 
 /** Offline throughout: `fetch` is replaced, so no request ever leaves the machine. */
@@ -35,6 +35,43 @@ const QUESTION = {
   param: "target",
   description: "Build a screen.",
 };
+
+describe("a reply with no usable answer", () => {
+  const ANSWER = '{"answers":[{"id":"documented:build.target","verdict":"no","quote":null}]}';
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function replies(...payloads: unknown[]): { calls: () => number } {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () => {
+      const payload = payloads[Math.min(calls, payloads.length - 1)];
+      calls += 1;
+      return new Response(JSON.stringify(payload), { status: 200 });
+    });
+    return { calls: () => calls };
+  }
+
+  const gemini = () => createJudge({ provider: "gemini", apiKey: "k" });
+
+  it("reads the text wherever it sits among the parts", async () => {
+    replies({ candidates: [{ content: { parts: [{ thoughtSignature: "abc" }, { text: ANSWER }] } }] });
+    expect((await gemini().ask([QUESTION]))[0]?.verdict).toBe("no");
+  });
+
+  it("asks once more, since the same question usually succeeds", async () => {
+    const seen = replies({ candidates: [{ content: { parts: [{ text: "" }] } }] }, { candidates: [{ content: { parts: [{ text: ANSWER }] } }] });
+    expect((await gemini().ask([QUESTION]))[0]?.verdict).toBe("no");
+    expect(seen.calls()).toBe(2);
+  });
+
+  it("then says so, rather than looking like a run with no judge", async () => {
+    const seen = replies({ candidates: [{ content: { parts: [{ text: "I could not determine this." }] } }] });
+    await expect(gemini().ask([QUESTION])).rejects.toThrow("no usable answer: I could not determine this.");
+    expect(seen.calls()).toBe(2);
+  });
+});
 
 describe("parseAnswers", () => {
   test("reads the plain shape", () => {
@@ -110,7 +147,7 @@ describe("createJudge", () => {
   });
 
   test("asks every question in one call", async () => {
-    const calls = stubFetch({ content: [{ type: "text", text: '{"answers":[]}' }] });
+    const calls = stubFetch({ content: [{ type: "text", text: '{"answers":[{"id":"documented:build.target","verdict":"no","quote":null}]}' }] });
     await createJudge({ provider: "anthropic", apiKey: "k" }).ask([
       QUESTION,
       { ...QUESTION, id: "documented:build.other", param: "other" },

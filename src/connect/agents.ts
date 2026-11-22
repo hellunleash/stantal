@@ -47,7 +47,7 @@ export const AGENTS: readonly AgentTarget[] = [
     file: ".mcp.json",
     key: "mcpServers",
     binaries: ["claude"],
-    markers: [".mcp.json", ".claude"],
+    markers: [".mcp.json", ".claude", "CLAUDE.md"],
     next: "Restart Claude Code and approve the server when it asks",
   },
   {
@@ -94,8 +94,13 @@ export function agentById(id: string): AgentTarget | null {
  * dependency as step 1 of our own audit's plan, so by the time most people run
  * this a local copy is already there — and where it is not, npx stays the
  * fallback and the version pin still holds.
+ *
+ * **No absolute paths.** This file is meant to be committed, so one person running
+ * this connects the whole team, and an absolute path to one person's `node` connects nobody
+ * else. `localEntry` is relative to the config's own folder. Claude Code starts a
+ * server there; the other two take `${workspaceFolder}`, which they expand.
  */
-export function serverEntry(version: string, localEntry?: string | null): {
+export function serverEntry(version: string, localEntry?: string | null, agent: AgentId = "claude-code"): {
   command: string;
   args: string[];
 } {
@@ -103,7 +108,8 @@ export function serverEntry(version: string, localEntry?: string | null): {
     // `node <path>` rather than the `.bin` shim: the shim is a shell script on
     // POSIX and a `.cmd` on Windows, and an MCP client spawning without a shell
     // cannot run the second one.
-    return { command: process.execPath, args: [localEntry, "mcp"] };
+    const path = agent === "claude-code" ? localEntry : ["$", "{workspaceFolder}/", localEntry].join("");
+    return { command: "node", args: [path, "mcp"] };
   }
   return { command: "npx", args: ["-y", `stantal@${version}`, "mcp"] };
 }

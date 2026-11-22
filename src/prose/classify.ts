@@ -45,6 +45,13 @@ export type ProseResult = {
   /** Which judge answered, so a cached result can be invalidated by a better one. */
   judge: string;
   /**
+   * How many questions went to the judge. Set only when there were some.
+   *
+   * What lets a report say the judge actually ran, as opposed to being available
+   * and having nothing to decide. Those read the same in every other field.
+   */
+  asked?: number;
+  /**
    * Why the judge could not answer, when it was asked and failed.
    *
    * Set rather than thrown. The judge is optional everywhere in this tool — a
@@ -255,9 +262,11 @@ function guidanceRemoved(before: Tool, after: Tool): Candidate[] {
     kept.some((survivor) => containment(survivor, sentence) >= SHORTENED_THRESHOLD);
 
   for (const sentence of deleted) {
-    if (sentence.length < MIN_GUIDANCE_LENGTH) continue;
-
     const param = [...surviving].find((name) => mentionsParameter(sentence, name) !== null) ?? null;
+    // Length stands in for "is this a real sentence", and naming a parameter answers
+    // that better. "oldStr must appear exactly once." is 32 characters and all rule.
+    if (sentence.length < MIN_GUIDANCE_LENGTH && param === null) continue;
+
     const target = param === null ? after.name : `${after.name}.${param}`;
 
     // Losing "pass X only when..." does not just remove guidance; it removes the
@@ -473,5 +482,11 @@ export async function classifyProse(
     .filter((f): f is ProseFinding => f !== null)
     .sort(compareFindings);
 
-  return { findings, skipped, judge: judge.id, ...(judgeError === undefined ? {} : { judgeError }) };
+  return {
+    findings,
+    skipped,
+    judge: judge.id,
+    ...(questions.length > 0 && judge.id !== noJudge.id ? { asked: questions.length } : {}),
+    ...(judgeError === undefined ? {} : { judgeError }),
+  };
 }

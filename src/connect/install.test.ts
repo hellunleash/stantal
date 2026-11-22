@@ -1,9 +1,10 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, test } from "vitest";
 import { AGENTS, agentById, serverEntry } from "./agents.js";
-import { detectAgents, install, setupPrompt } from "./install.js";
+import { detectAgents, install, installWarnings, setupPrompt } from "./install.js";
 
 let dir: string;
 
@@ -163,5 +164,65 @@ describe("the setup prompt", () => {
     const prompt = setupPrompt();
     expect(prompt).toContain("Do not upgrade anything");
     expect(prompt).toContain("do not change any code other than generated test files");
+  });
+});
+
+describe("a monorepo", () => {
+  function repository(): { root: string; pkg: string } {
+    const root = mkdtempSync(join(tmpdir(), "stantal-mono-"));
+    const pkg = join(root, "frontend");
+    mkdirSync(pkg);
+    execFileSync("git", ["init", "-q"], { cwd: root });
+    return { root, pkg };
+  }
+
+  it("finds the agent from a marker at the repository root", () => {
+    const { root, pkg } = repository();
+    writeFileSync(join(root, "CLAUDE.md"), "# notes");
+    const found = detectAgents(pkg);
+    expect(found.map((f) => f.agent.id)).toEqual(["claude-code"]);
+    expect(found[0]?.strength).toBe("marker");
+    expect(found[0]?.because).toContain("root of this repository");
+  });
+
+  it("does not take an editor folder at the root as a request for a config", () => {
+    const { root, pkg } = repository();
+    writeFileSync(join(root, "CLAUDE.md"), "# notes");
+    mkdirSync(join(root, ".vscode"));
+    expect(detectAgents(pkg).map((f) => f.agent.id)).toEqual(["claude-code"]);
+  });
+
+  it("lets a marker in the package win over one further up", () => {
+    const { root, pkg } = repository();
+    mkdirSync(join(root, ".claude"));
+    mkdirSync(join(pkg, ".cursor"));
+    expect(detectAgents(pkg).map((f) => f.agent.id)).toEqual(["cursor"]);
+  });
+
+  it("warns that the config only loads from the folder the agent opens", () => {
+    const { pkg } = repository();
+    expect(installWarnings(pkg, false, ".mcp.json")[0]).toContain("frontend/");
+  });
+
+  it("says nothing at the root of a repository", () => {
+    const { root } = repository();
+    expect(installWarnings(root, false, ".mcp.json")).toEqual([]);
+  });
+
+  it("warns when git ignores the briefing", () => {
+    const { root } = repository();
+    expect(installWarnings(root, true, ".mcp.json")[0]).toContain("git ignores AGENTS.md");
+  });
+});
+
+describe("the entry a config gets", () => {
+  it("carries no path from this machine when a local install exists", () => {
+    const entry = serverEntry("0.8.0", "node_modules/stantal/dist/cli.js");
+    expect(entry).toEqual({ command: "node", args: ["node_modules/stantal/dist/cli.js", "mcp"] });
+  });
+
+  it("uses the variable an editor expands for its own folder", () => {
+    const entry = serverEntry("0.8.0", "node_modules/stantal/dist/cli.js", "cursor");
+    expect(entry.args[0]).toBe(["$", "{workspaceFolder}/node_modules/stantal/dist/cli.js"].join(""));
   });
 });

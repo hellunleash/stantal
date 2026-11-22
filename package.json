@@ -58,6 +58,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
+    "@sveltejs/acorn-typescript": "^1.0.13",
     "acorn": "^8.18.0",
     "pacote": "^21.5.1",
     "resolve.exports": "^2.0.3",

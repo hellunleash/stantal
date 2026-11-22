@@ -148,8 +148,33 @@ function evalTemplate(node: AnyNode, ctx: Ctx, path: string, depth: number): unk
   return out;
 }
 
-function evalNode(node: AnyNode, ctx: Ctx, path: string, depth: number): unknown {
+/**
+ * The expression underneath TypeScript's type-only wrappers.
+ *
+ * `"read" as const` and `{ ... } satisfies Tool` hold the same value with the
+ * types erased, and a repository's own source is full of them. Published
+ * JavaScript never contains these nodes, so this changes nothing there.
+ */
+export function unwrapTypeScript<T extends AnyNode>(node: T): AnyNode {
+  let current: AnyNode = node;
+  for (;;) {
+    const type = current.type as string;
+    if (
+      type !== "TSAsExpression" &&
+      type !== "TSSatisfiesExpression" &&
+      type !== "TSNonNullExpression" &&
+      type !== "TSTypeAssertion" &&
+      type !== "ParenthesizedExpression"
+    ) {
+      return current;
+    }
+    current = (current as unknown as { expression: AnyNode }).expression;
+  }
+}
+
+function evalNode(wrapped: AnyNode, ctx: Ctx, path: string, depth: number): unknown {
   if (depth > MAX_DEPTH) return record(ctx, path);
+  const node = unwrapTypeScript(wrapped);
 
   switch (node.type) {
     case "Literal": {

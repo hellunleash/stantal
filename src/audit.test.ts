@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { describe, expect, test } from "vitest";
-import { auditProject, auditVerdict, contractDependencies, heldByRange, isUnreachable } from "./audit.js";
+import { dirname, join } from "node:path";
+import { describe, expect, it, test } from "vitest";
+import { auditForAgent, auditProject, auditVerdict, contractDependencies, heldByRange, isUnreachable } from "./audit.js";
 import { RegistryError, type Registry } from "./registry/npm.js";
 import { memoryRepoSource } from "./blast/repo.js";
 
@@ -278,5 +278,109 @@ describe("contracts the repository writes itself", () => {
     const result = await audit(project({}), registryOf({}, {}));
     expect(result.authored).toEqual([]);
     expect(result.authoredNotes).toEqual([]);
+  });
+});
+
+describe("what the audit does not get to look at", () => {
+  function project(files: Record<string, string>): string {
+    const root = mkdtempSync(join(tmpdir(), "stantal-gaps-"));
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    return root;
+  }
+
+  const registry = { manifest: async () => ({ version: "1.0.0" }) } as unknown as Registry;
+
+  it("never lists stantal as a contract this project depends on", () => {
+    const root = project({
+      "package.json": JSON.stringify({ devDependencies: { stantal: "1.0.0" } }),
+      "node_modules/stantal/package.json": JSON.stringify({ name: "stantal", version: "1.0.0", main: "index.js" }),
+      "node_modules/stantal/index.js": 'export const tools = [{ name: "audit_project", description: "Audit.", inputSchema: { type: "object" } }];',
+    });
+    expect(contractDependencies(root)).toEqual([]);
+  });
+
+  it("does not report nothing to check about a monorepo root", async () => {
+    const root = project({ "frontend/package.json": "{}", "packages/api/package.json": "{}" });
+    const result = await auditProject({ directory: root, registry });
+    expect(result.otherManifests).toEqual(["frontend/package.json", "packages/api/package.json"]);
+    expect(auditVerdict(result)).toBe("unreadable");
+  });
+
+  it("finds the tools a repository writes in its own code", async () => {
+    const root = project({
+      "package.json": "{}",
+      "lib/tools.ts": `import { tool } from "ai";
+        import { z } from "zod";
+        export const tools = { search: tool({ description: "Search.", inputSchema: z.object({ q: z.string() }) }) };`,
+    });
+    const result = await auditProject({ directory: root, registry });
+    expect(result.authored.map((c) => [c.catalog, c.tools, c.baseline])).toEqual([["lib/tools.ts", 1, null]]);
+  });
+
+  it("counts a language it did not open", async () => {
+    const root = project({ "package.json": "{}", "server/a.rs": "fn main() {}" });
+    const result = await auditProject({ directory: root, registry });
+    expect(result.authoredNotOpened).toEqual([{ extension: ".rs", files: 1 }]);
+  });
+});
+
+describe("whether the AI layers ran", () => {
+  // A judge that answers every question it is given, so a run can be told apart
+  // from a judge that was available and asked nothing.
+  const judge = {
+    id: "test:judge",
+    ask: async (questions: Array<{ id: string }>) => questions.map((q) => ({ id: q.id, verdict: "no" as const, quote: null })),
+  };
+
+  function upgrade() {
+    const root = project({ "@example/tools": { version: "1.0.0", files: pack("@example/tools", PLAIN, []) } });
+    const registry = registryOf(
+      { "@example/tools": "2.0.0" },
+      {
+        "@example/tools@1.0.0": pack("@example/tools", PLAIN, []),
+        "@example/tools@2.0.0": pack("@example/tools", PLAIN, ["target"]),
+      },
+    );
+    return { root, registry };
+  }
+
+  it("says neither ran when there is no key, and how to turn them on", async () => {
+    const { root, registry } = upgrade();
+    const result = await audit(root, registry, { behaviourRequested: true });
+    expect(result.ai.judge.status).toBe("no_key");
+    expect(result.ai.behaviour.status).toBe("no_key");
+    const agent = auditForAgent(result) as { ai_layers: { how_to_enable?: string } };
+    expect(agent.ai_layers.how_to_enable).toContain("GEMINI_API_KEY");
+  });
+
+  it("tells a run that skipped Layer 2 apart from one that had no key for it", async () => {
+    const { root, registry } = upgrade();
+    const result = await audit(root, registry);
+    expect(result.ai.behaviour.status).toBe("not_requested");
+  });
+
+  it("says the judge ran, and how much it answered", async () => {
+    const { root, registry } = upgrade();
+    const result = await audit(root, registry, { judge });
+    expect(result.ai.judge).toEqual({ status: "ran", model: "test:judge", detail: "answered 1 question(s)" });
+    const agent = auditForAgent(result) as { ai_layers: { how_to_enable?: string } };
+    expect(agent.ai_layers.how_to_enable).toBeUndefined();
+  });
+
+  it("says a judge that was ready had nothing to decide, which is not the same as running", async () => {
+    const root = project({ "@example/tools": { version: "2.0.0", files: pack("@example/tools", PLAIN, []) } });
+    const result = await audit(root, registryOf({ "@example/tools": "2.0.0" }, {}), { judge });
+    expect(result.ai.judge.status).toBe("nothing_to_do");
+  });
+
+  it("says a judge that failed, with its reason", async () => {
+    const { root, registry } = upgrade();
+    const failing = { id: "test:judge", ask: async () => { throw new Error("returned 429"); } };
+    const result = await audit(root, registry, { judge: failing });
+    expect(result.ai.judge.status).toBe("failed");
+    expect(result.ai.judge.detail).toContain("429");
   });
 });

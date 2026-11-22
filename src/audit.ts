@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { exportedSubpaths, fsPackageSource } from "./extract/package-source.js";
 import { extractFromModule } from "./extract/module.js";
@@ -8,6 +8,7 @@ import { hostReadiness, type HostReadiness } from "./emit/host.js";
 import {
   buildReport,
   countFindings,
+  CONTRACT_UNCHANGED,
   type BehaviourOptions,
   type Report,
   type VerdictLevel,
@@ -15,9 +16,10 @@ import {
 import type { Registry } from "./registry/npm.js";
 import type { Judge } from "./prose/judge.js";
 import type { UsageProfile } from "./usage/otel.js";
-import { fsJsonSource, gitIgnored, type RepoSource } from "./blast/repo.js";
-import { discoverHostContracts, type DiscoveryNote, type HostContract } from "./host/discover.js";
+import { fsJsonSource, type RepoSource } from "./blast/repo.js";
+import type { DiscoveryNote, HostContract } from "./host/discover.js";
 import { baselinePath, loadBaseline } from "./host/baseline.js";
+import { discoverRepoContracts, type NotOpened } from "./host/source.js";
 
 /**
  * The whole product with no arguments.
@@ -88,10 +90,54 @@ export type AuditResult = {
   authored: AuthoredContract[];
   /** Documents discovery could not read. A gap, never a finding. */
   authoredNotes: DiscoveryNote[];
+  /** Languages in this tree that no reader here opens, with a file count for each. */
+  authoredNotOpened: NotOpened[];
+  /**
+   * Dependencies with an entry point we could not read and none we could.
+   *
+   * They are not in `entries`, because nothing says they hand a model tools. They
+   * are not cleared either, because we could not look.
+   */
+  unread: UnreadDependency[];
+  /**
+   * Manifests further down, when this directory has none of its own.
+   *
+   * A monorepo's root declares nothing, so reading it alone reports "nothing to
+   * check" about a repository that may depend on anything.
+   */
+  otherManifests: string[];
   /** Whether anything here could run the tests `pin` would write. */
   readiness: HostReadiness;
+  /** Whether each layer that calls a model ran, and if not, why not. */
+  ai: AiLayers;
   generatedAt: string;
 };
+
+/**
+ * What happened to one of the two layers that call a model.
+ *
+ * Both are optional, and that is why this exists. A run without them still gives
+ * a full answer from the other layers, so nothing looks wrong, and a person reads
+ * "unconfirmed" or an empty behaviour section as the tool having looked. It had
+ * not. So the run says which layers ran, and how to turn on the ones that did not.
+ */
+export type AiLayerStatus = "ran" | "no_key" | "not_requested" | "nothing_to_do" | "failed";
+
+export type AiLayer = {
+  status: AiLayerStatus;
+  /** The model that ran it, or would have. Null when there is none. */
+  model: string | null;
+  detail: string;
+};
+
+export type AiLayers = { judge: AiLayer; behaviour: AiLayer };
+
+/** What to tell somebody who wants the AI layers on. Their key, and their bill. */
+export const ENABLE_AI_LAYERS =
+  "add ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY to .env.local or .env in this project, " +
+  "keep that file out of git, and run the audit again. The calls use your key and are billed to you.";
+
+export type UnreadDependency = { package: string; version: string; subpaths: string[] };
 
 export type AuditOptions = {
   directory: string;
@@ -113,14 +159,17 @@ export type AuditOptions = {
   concurrency?: number;
   onProgress?: (done: number, total: number, pkg: string) => void;
   /**
+   * Whoever ran this asked for Layer 2. Read only when `behaviour` is unset, to
+   * tell "asked, and there was no key" apart from "never asked".
+   */
+  behaviourRequested?: boolean;
+  /**
    * Layer 2, per pair. Left unset it does not run and no model is ever called.
    *
-   * Deliberately not offered on the local no-argument command. There it would
-   * turn a command somebody types casually into k calls per request per side
-   * per dependency, which is exactly the surprise bill that gets a tool
-   * uninstalled. `stantal watch` is where it earns its cost: it runs on a
-   * schedule, at most once per release, and the answer lands on a pull request
-   * somebody is deciding from.
+   * Never on by default, so the command somebody types casually cannot turn into
+   * k calls per request per side per dependency. Typing `--behaviour` is not
+   * casual, and it used to be dropped here without a word: the run reported
+   * `behavioural: 0` having never asked a model anything.
    */
   behaviour?: BehaviourOptions;
 };
@@ -141,11 +190,22 @@ export function contractDependencies(directory: string): Array<{
   subpaths: string[];
   tools: number;
 }> {
+  return scanDependencies(directory).contracts;
+}
+
+function scanDependencies(directory: string): {
+  contracts: Array<{ package: string; version: string; subpaths: string[]; tools: number }>;
+  unread: UnreadDependency[];
+} {
   const manifest = readManifest(directory);
-  if (manifest === null) return [];
+  if (manifest === null) return { contracts: [], unread: [] };
 
   const out: Array<{ package: string; version: string; subpaths: string[]; tools: number }> = [];
+  const unread: UnreadDependency[] = [];
   for (const name of declaredDependencies(manifest)) {
+    // Stantal's own server is not a contract this project depends on. Listing it
+    // has every project asked to pin contract tests for the tool asking.
+    if (name === "stantal") continue;
     const dir = packageDirectory(name, directory);
     if (dir === null) continue;
     const source = fsPackageSource(dir);
@@ -154,20 +214,46 @@ export function contractDependencies(directory: string): Array<{
     const version = typeof own["version"] === "string" ? own["version"] : "unknown";
 
     const withTools: string[] = [];
+    const notRead: string[] = [];
     let tools = 0;
     for (const subpath of exportedSubpaths(own)) {
       const result = extractFromModule({ package: name, version, subpath, source });
       if (result.present && result.contract.tools.length > 0) {
         withTools.push(subpath);
         tools += result.contract.tools.length;
+      } else if (!result.present && result.absence.reason === "descriptors_unreadable") {
+        notRead.push(subpath);
       }
     }
     // Only packages that actually hand a model a tool set. Listing every
     // dependency would bury the handful that matter under a hundred that
     // cannot be affected by any of this.
     if (withTools.length > 0) out.push({ package: name, version, subpaths: withTools, tools });
+    else if (notRead.length > 0) unread.push({ package: name, version, subpaths: notRead });
   }
-  return out;
+  return { contracts: out, unread };
+}
+
+/** Manifests one or two levels down, for a directory that has none of its own. */
+function nestedManifests(directory: string): string[] {
+  const found: string[] = [];
+  const skip = new Set(["node_modules", "dist", "build", "vendor", "target"]);
+  const walk = (relative: string, depth: number): void => {
+    let entries;
+    try {
+      entries = readdirSync(join(directory, relative), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".") || skip.has(entry.name)) continue;
+      const child = relative === "" ? entry.name : `${relative}/${entry.name}`;
+      if (existsSync(join(directory, child, "package.json"))) found.push(`${child}/package.json`);
+      if (depth > 1) walk(child, depth - 1);
+    }
+  };
+  walk("", 2);
+  return found.sort();
 }
 
 function readManifest(directory: string): Record<string, unknown> | null {
@@ -293,7 +379,7 @@ export async function auditProject(options: AuditOptions): Promise<AuditResult> 
   const { directory, registry } = options;
   const testDir = options.testDir ?? "stantal";
   const manifest = readManifest(directory);
-  const deps = contractDependencies(directory);
+  const { contracts: deps, unread } = scanDependencies(directory);
   let done = 0;
 
   const entries = await pooled(deps, options.concurrency ?? 4, async (dep) => {
@@ -337,7 +423,10 @@ export async function auditProject(options: AuditOptions): Promise<AuditResult> 
         from: dep.version,
         to: latest,
         registry,
-        subpaths: dep.subpaths,
+        // Every entry point, not only the ones with tools today. Narrowing here is
+        // what let this say `clean` where `stantal <pkg> <from> <to>` said
+        // `unreadable` about the same pair, and it hid an entry point that gains
+        // its first tool in the newer release.
         ...(options.judge === undefined ? {} : { judge: options.judge }),
         ...(options.behaviour === undefined ? {} : { behaviour: options.behaviour }),
         ...(options.repo === undefined ? {} : { repo: options.repo }),
@@ -363,13 +452,10 @@ export async function auditProject(options: AuditOptions): Promise<AuditResult> 
     return a.package.localeCompare(b.package);
   });
 
-  // Offline, and it stays offline: a walk over the repo's own JSON, parsed by
-  // the same extractor `stantal manifest` uses. Nothing is fetched, so this
-  // costs nothing on the run a first-time user makes.
-  const documents = fsJsonSource(directory);
-  const discovery = discoverHostContracts(documents, {
-    ignored: gitIgnored(directory, documents.files()),
-  });
+  // Offline, and it stays offline: a walk over the repo's own documents and code,
+  // parsed and never run. Nothing is fetched, so this costs nothing on the run a
+  // first-time user makes.
+  const { discovery } = discoverRepoContracts(directory, fsJsonSource(directory));
   const authored: AuthoredContract[] = discovery.contracts.map((contract) => {
     let baseline: string | null = null;
     try {
@@ -388,9 +474,60 @@ export async function auditProject(options: AuditOptions): Promise<AuditResult> 
     entries,
     authored,
     authoredNotes: discovery.notes,
+    authoredNotOpened: discovery.notOpened,
+    unread,
+    otherManifests: manifest === null ? nestedManifests(directory) : [],
     readiness: hostReadiness(directory),
+    ai: aiLayers(options, entries),
     generatedAt: new Date().toISOString(),
   };
+}
+
+/** Read off the reports, so it says what happened rather than what was configured. */
+function aiLayers(options: AuditOptions, entries: readonly AuditEntry[]): AiLayers {
+  const surfaces = entries.flatMap((entry) => entry.report?.surfaces ?? []);
+  const noKey = "no model key was found";
+
+  let judge: AiLayer;
+  const judgeId = options.judge?.id ?? null;
+  if (judgeId === null) {
+    judge = { status: "no_key", model: null, detail: noKey };
+  } else {
+    const failed = surfaces.map((s) => s.prose.judgeError).find((e) => e !== undefined);
+    const asked = surfaces.reduce((n, s) => n + (s.prose.asked ?? 0), 0);
+    judge =
+      failed !== undefined
+        ? { status: "failed", model: judgeId, detail: failed }
+        : asked > 0
+          ? { status: "ran", model: judgeId, detail: `answered ${asked} question(s)` }
+          : { status: "nothing_to_do", model: judgeId, detail: "no finding needed a judgement call" };
+  }
+
+  let behaviour: AiLayer;
+  const caller = options.behaviour?.caller ?? null;
+  if (options.behaviour === undefined || caller === null) {
+    behaviour =
+      options.behaviourRequested === true
+        ? { status: "no_key", model: null, detail: noKey }
+        : { status: "not_requested", model: null, detail: "Layer 2 was not asked for. Run with --behaviour, or behaviour: true" };
+  } else {
+    const runs = surfaces.flatMap((s) => (s.behaviour === null ? [] : [s.behaviour]));
+    const measured = runs.filter((run) => run.corpus > 0);
+    const calls = measured.reduce((n, run) => n + run.stats.hits + run.stats.misses, 0);
+    const problem = runs.flatMap((run) => run.skipped).find((skip) => skip.reason !== CONTRACT_UNCHANGED);
+    behaviour =
+      measured.length > 0
+        ? { status: "ran", model: caller.id, detail: `${calls} model call(s) across ${measured.length} entry point(s)` }
+        : problem !== undefined
+          ? { status: "failed", model: caller.id, detail: problem.reason }
+          : {
+              status: "nothing_to_do",
+              model: caller.id,
+              detail: "no upgrade here changes a contract a model is shown, so there was nothing to compare",
+            };
+  }
+
+  return { judge, behaviour };
 }
 
 function message(error: unknown): string {
@@ -423,10 +560,26 @@ function message(error: unknown): string {
 export function auditForAgent(result: AuditResult): Record<string, unknown> {
   return {
       verdict: auditVerdict(result),
+      // First, because the rest reads the same whether or not these ran. An agent
+      // is told to report this to the person before anything else.
+      ai_layers: {
+        judge: result.ai.judge,
+        behaviour: result.ai.behaviour,
+        ...(result.ai.judge.status === "no_key" || result.ai.behaviour.status === "no_key"
+          ? { how_to_enable: ENABLE_AI_LAYERS }
+          : {}),
+      },
       declared_dependencies: result.declared,
       contract_dependencies: result.entries.length,
       can_run_tests: result.readiness.hasRunner,
       missing_for_tests: result.readiness.missing,
+      // A test command that exists and cannot run Vitest suites. Without this an
+      // agent tells a project with a working test suite that it has none.
+      other_test_runner: result.readiness.otherRunner,
+      // This directory declares nothing and these do. Not "nothing to check".
+      other_manifests: result.otherManifests,
+      // No tools read, and an entry point we could not read. Not cleared.
+      unread_dependencies: result.unread,
       // Contracts written here rather than installed. On a real application
       // the dependency list covered 1 of 35, because the rest of what a model
       // reads was generated in the repo. An agent that only ever saw the
@@ -441,6 +594,7 @@ export function auditForAgent(result: AuditResult): Record<string, unknown> {
         has_baseline: contract.baseline !== null,
       })),
       authored_unreadable: result.authoredNotes.map((n) => ({ where: n.where, detail: n.detail })),
+      authored_not_opened: result.authoredNotOpened,
       dependencies: result.entries.map((entry) => ({
         package: entry.package,
         installed: entry.installed,
@@ -478,7 +632,7 @@ export function auditVerdict(result: AuditResult): VerdictLevel | "nothing-to-ch
   const unreachable = result.entries.some(isUnreachable);
 
   if (verdicts.length === 0) {
-    if (unreachable) return "unreadable";
+    if (unreachable || result.otherManifests.length > 0) return "unreadable";
     return result.entries.length === 0 ? "nothing-to-check" : "clean";
   }
 

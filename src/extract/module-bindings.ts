@@ -1,4 +1,5 @@
-import { parse } from "acorn";
+import { tsPlugin } from "@sveltejs/acorn-typescript";
+import { Parser, parse } from "acorn";
 import type { AnyNode, Expression, Program } from "acorn";
 import { UNRESOLVED, evaluate, isUnresolved, type BindingResolver } from "./js-literal.js";
 import { resolveSpecifier, type EntryPointQuery, type PackageSource } from "./package-source.js";
@@ -47,7 +48,38 @@ type ModuleFacts = {
   exportStars: string[];
 };
 
+/**
+ * A repository's own source, which unlike a published package is often TypeScript.
+ *
+ * JSX is a separate parser because the two grammars disagree: `<T>x` is a cast in
+ * a `.ts` file and an element in a `.tsx` one. The nodes acorn does not know about
+ * carry only types, and every reader here walks past them.
+ */
+const TYPESCRIPT_PARSER = Parser.extend(tsPlugin());
+const TSX_PARSER = Parser.extend(tsPlugin({ jsx: true }));
+
+function parseTypeScript(code: string, path: string): Program | null {
+  const parser = /\.(?:tsx|jsx)$/i.test(path) ? TSX_PARSER : TYPESCRIPT_PARSER;
+  try {
+    return parser.parse(code, {
+      ecmaVersion: "latest",
+      sourceType: "module",
+      allowHashBang: true,
+      allowReturnOutsideFunction: true,
+      allowAwaitOutsideFunction: true,
+      locations: true,
+    }) as Program;
+  } catch {
+    return null;
+  }
+}
+
 export function parseModule(code: string, source: PackageSource, path: string): ParsedModule | null {
+  if (/\.(?:[cm]?ts|tsx|jsx)$/i.test(path)) {
+    const program = parseTypeScript(code, path);
+    return program === null ? null : { program, source, path };
+  }
+
   // A pack is usually ESM, but plenty of published dist output is CommonJS.
   for (const sourceType of ["module", "script"] as const) {
     try {
@@ -343,6 +375,22 @@ export class ModuleGraph {
           stack.push(value);
         }
       }
+    }
+    return out;
+  }
+
+  /**
+   * The files `deferredModules` names, parsed.
+   *
+   * Null for one we could not parse. A JSON target is left out: `require("../package.json")`
+   * is a data file, and it holds no code to follow.
+   */
+  deferredTargets(module: ParsedModule): Array<ParsedModule | null> {
+    const out: Array<ParsedModule | null> = [];
+    for (const { specifier } of this.deferredModules(module)) {
+      const target = resolveSpecifier(specifier, module.path, module.source, this.query);
+      if (target === null || /\.json$/i.test(target.path)) continue;
+      out.push(this.load(target.source, target.path));
     }
     return out;
   }

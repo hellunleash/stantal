@@ -71,6 +71,31 @@ jobs:
       - name: The bin the manifest promises exists and runs
         run: node dist/cli.js --help
 
+      # `node dist/cli.js` is not how anybody meets this tool. An installed bin
+      # is reached through a link, and a CLI that misreads that exits 0 and prints
+      # nothing, which no step above can see. npm links on POSIX, pnpm everywhere.
+      - name: The packed tarball runs through an installed bin
+        shell: bash
+        run: |
+          tarball="$(pwd)/$(npm pack --silent | tail -n 1)"
+          for manager in npm pnpm; do
+            project="$(mktemp -d)"
+            cd "$project"
+            npm init -y > /dev/null
+            if [ "$manager" = npm ]; then
+              npm install --silent --no-audit --no-fund "$tarball"
+              printed="$(npx --no-install stantal --version)"
+            else
+              npx --yes pnpm@11 add "$tarball"
+              printed="$(npx --yes pnpm@11 exec stantal --version)"
+            fi
+            echo "$manager: $printed"
+            case "$printed" in
+              "stantal "*) ;;
+              *) echo "::error::stantal printed nothing through $manager's bin"; exit 1 ;;
+            esac
+          done
+
   private:
     name: nothing private is tracked
     runs-on: ubuntu-latest
@@ -198,6 +223,10 @@ jobs:
             // for a fortnight on a check that was stale, not on a keyless run
             // that was broken.
             if (!Array.isArray(r.dependencies)) throw new Error("the audit produced no dependencies list");
+            // With no key, the audit has to say so. A keyless run that looks like
+            // a full one is what made people think the AI layers had looked.
+            if (r.ai_layers?.judge?.status !== "no_key") throw new Error("the audit did not say the judge had no key");
+            if (!String(r.ai_layers?.how_to_enable ?? "").includes("_API_KEY")) throw new Error("the audit did not say how to add a key");
             console.log(`keyless audit: ${r.verdict}, ${r.dependencies.length} contract dependency/ies`);
           ' "$audit"
 

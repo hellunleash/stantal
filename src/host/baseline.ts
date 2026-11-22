@@ -136,7 +136,11 @@ export function saveBaseline(
   for (const [index, path] of contract.sources.entries()) {
     const text = read(path);
     if (text === null) throw new Error(`cannot read ${path}`);
-    sources.push({ path, file: `${index}-${path.split("/").pop() ?? "document.json"}` });
+    // A source contract is stored as its rendered JSON, under a name that says so.
+    // A `0-tools.ts` full of JSON would fail the repository's own type-check the
+    // moment it was committed, and the `tsconfig` of most repos would find it.
+    const base = path.split("/").pop() ?? "document.json";
+    sources.push({ path, file: `${index}-${/\.(?:json|ya?ml)$/i.test(base) ? base : `${base}.json`}` });
     texts.push(text);
   }
 

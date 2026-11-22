@@ -194,6 +194,24 @@ function sourceOver(root: string, rules: WalkRules): RepoSource {
   };
 }
 
+/** JavaScript and TypeScript, for reading a contract out of a repository's own code. */
+export function fsCodeSource(root: string): RepoSource {
+  return sourceOver(root, { keep: (name) => /\.(?:[cm]?[jt]s|[jt]sx)$/i.test(name), dotDirectories: false });
+}
+
+/**
+ * Source in languages no reader here opens.
+ *
+ * Listed so a count can be reported. "None found" about a repository that is half
+ * Rust is our limit presented as a fact about them.
+ */
+export function fsForeignSource(root: string): RepoSource {
+  return sourceOver(root, {
+    keep: (name) => /\.(?:rs|go|rb|java|kt|swift|php|cs)$/i.test(name),
+    dotDirectories: false,
+  });
+}
+
 /** The consumer's own source, for Layer 3. Dot directories are tooling, not code. */
 export function fsRepoSource(root: string): RepoSource {
   return sourceOver(root, { keep: isScannable, dotDirectories: false });

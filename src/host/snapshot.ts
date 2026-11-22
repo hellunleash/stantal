@@ -1,9 +1,10 @@
 import { buildManifestReport } from "../report.js";
-import type { Report } from "../report.js";
+import type { BehaviourOptions, Report } from "../report.js";
 import type { Judge } from "../prose/judge.js";
-import { gitIgnored, type RepoSource } from "../blast/repo.js";
-import { discoverHostContracts, readManifestText, type Discovery, type HostContract } from "./discover.js";
+import type { RepoSource } from "../blast/repo.js";
+import { readManifestText, type HostContract } from "./discover.js";
 import { baselinePath, loadBaseline, readBaselineMeta, saveBaseline } from "./baseline.js";
+import { discoverRepoContracts, type RepoDiscovery } from "./source.js";
 
 /**
  * Contracts this repo writes: find them, and say what changed since last time.
@@ -26,7 +27,7 @@ export type SnapshotEntry = {
 };
 
 export type SnapshotResult = {
-  discovery: Discovery;
+  discovery: RepoDiscovery;
   entries: SnapshotEntry[];
 };
 
@@ -34,6 +35,8 @@ export type SnapshotOptions = {
   root: string;
   repo: RepoSource;
   judge?: Judge | null;
+  /** Layer 2. Off unless asked for by name, and it only runs on a contract that moved. */
+  behaviour?: BehaviourOptions | undefined;
   /** Passed through to the extractor, exactly as `stantal manifest` takes them. */
   fieldsKey?: string | undefined;
   excludeWhen?: readonly { key: string; value: string }[] | undefined;
@@ -47,10 +50,7 @@ export type SnapshotOptions = {
  * that edits a repository the first time it is run is one people stop running.
  */
 export async function snapshotHostContracts(options: SnapshotOptions): Promise<SnapshotResult> {
-  const discovery = discoverHostContracts(options.repo, {
-    fieldsKey: options.fieldsKey,
-    ignored: gitIgnored(options.root, options.repo.files()),
-  });
+  const { discovery, repo } = discoverRepoContracts(options.root, options.repo, { fieldsKey: options.fieldsKey });
   const entries: SnapshotEntry[] = [];
 
   for (const found of discovery.contracts) {
@@ -73,7 +73,7 @@ export async function snapshotHostContracts(options: SnapshotOptions): Promise<S
     const now: { text: string; origin: string }[] = [];
     let missing: string | null = null;
     for (const path of contract.sources) {
-      const text = readManifestText((p) => options.repo.read(p), path);
+      const text = readManifestText((p) => repo.read(p), path);
       if (text === null) {
         missing = `${path} could not be read`;
         break;
@@ -93,6 +93,7 @@ export async function snapshotHostContracts(options: SnapshotOptions): Promise<S
       to: { version: "working tree", sources: now },
       package: contract.catalog,
       ...(options.judge ? { judge: options.judge } : {}),
+      ...(options.behaviour !== undefined ? { behaviour: options.behaviour } : {}),
       ...(options.fieldsKey !== undefined ? { fieldsKey: options.fieldsKey } : {}),
       ...(options.excludeWhen !== undefined ? { excludeWhen: options.excludeWhen } : {}),
       // Layer 3 is deliberately not run here. Its first question is whether the

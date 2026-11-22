@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyReplay, main, repoRootFor, warnIfGeminiBillsACard } from "./cli.js";
+import { applyReplay, isEntryPoint, main, repoRootFor, warnIfGeminiBillsACard } from "./cli.js";
 
 /**
  * The CLI's flag plumbing, tested where it can be tested without a network.
@@ -30,6 +31,42 @@ afterEach(() => {
   // a machine with a `.env` and one without would run different tests.
   process.env = saved;
   vi.restoreAllMocks();
+});
+
+describe("isEntryPoint", () => {
+  let root: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "stantal-entry-"));
+    mkdirSync(join(root, "store"));
+    writeFileSync(join(root, "store", "cli.js"), "");
+    writeFileSync(join(root, "store", "other.js"), "");
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const moduleUrl = () => pathToFileURL(join(root, "store", "cli.js")).href;
+
+  it("is true for the module's own path", () => {
+    expect(isEntryPoint(join(root, "store", "cli.js"), moduleUrl())).toBe(true);
+  });
+
+  it("is true when the script was reached through a link, which is how pnpm installs a package", () => {
+    // A junction needs no privilege on Windows, and the type is ignored elsewhere.
+    symlinkSync(join(root, "store"), join(root, "linked"), "junction");
+    expect(isEntryPoint(join(root, "linked", "cli.js"), moduleUrl())).toBe(true);
+  });
+
+  it("is false for another script, which is what stops a test import running the CLI", () => {
+    expect(isEntryPoint(join(root, "store", "other.js"), moduleUrl())).toBe(false);
+  });
+
+  it("is false with no script, or one that cannot be resolved", () => {
+    expect(isEntryPoint(undefined, moduleUrl())).toBe(false);
+    expect(isEntryPoint(join(root, "missing.js"), moduleUrl())).toBe(false);
+  });
 });
 
 describe("applyReplay", () => {

@@ -13,7 +13,7 @@
  */
 
 /** How a parameter was referred to, kept because it is the evidence. */
-export type MentionForm = "code-span" | "quoted" | "directive";
+export type MentionForm = "code-span" | "quoted" | "directive" | "identifier";
 
 export type Mention = {
   param: string;
@@ -39,8 +39,12 @@ export function sentences(text: string): string[] {
     text,
   );
 
+  // A sentence can open with a parameter name, which is the one lowercase start
+  // that is not a clause: "Replace it in a file. oldStr must appear exactly once."
+  // Read as one sentence, deleting the second half left something that still looked
+  // like the whole, and the rule that was lost went unreported.
   return guarded
-    .split(/(?<=[.!?])[\s\n]+(?=[A-Z`"'(—-])/)
+    .split(/(?<=[.!?])[\s\n]+(?=[A-Z`"'(—-]|[a-z][a-z0-9]*[A-Z_]\w*)/)
     .map((s) => s.replace(/\u0000/g, ".").replace(/\s+/g, " ").trim())
     .filter((s) => s.length > 0);
 }
@@ -60,7 +64,12 @@ function escapeForRegex(value: string): string {
  * - a directive — "pass app", "omit app", "set app to…" — where a verb that only
  *   makes sense about an argument sits immediately before the name.
  *
- * A bare occurrence of the word is not a reference. That is the whole point.
+ * A bare occurrence of the word is not a reference. That is the whole point:
+ * `app`, `limit` and `context` are ordinary English.
+ *
+ * `oldStr` and `post_logout_uri` are not, and nothing else in a sentence could be
+ * spelled that way. So a name shaped like an identifier counts wherever it appears,
+ * matched exactly. Found on `lmnr`, whose tool says "oldStr must appear exactly once."
  */
 const DIRECTIVES = [
   "pass",
@@ -93,6 +102,11 @@ export function mentionsParameter(text: string, param: string): Mention | null {
     "i",
   ).exec(text);
   if (directive) return { param, form: "directive", quote: directive[0] };
+
+  if (/[a-z][A-Z]|_|\d/.test(param)) {
+    const bare = new RegExp("(?<![\\w-])" + name + "(?![\\w-])").exec(text);
+    if (bare) return { param, form: "identifier", quote: bare[0] };
+  }
 
   return null;
 }

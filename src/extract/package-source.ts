@@ -94,8 +94,14 @@ function toPackageRelative(path: string): string {
 function candidatePaths(base: string): string[] {
   const path = toPackageRelative(base);
   if (path === "") return [];
-  const withExtension = /\.(js|mjs|cjs|json|jsx)$/.test(path);
-  if (withExtension) return [path];
+  // Source written for a bundler or for `tsc`: `./x.js` can name `./x.ts` on disk,
+  // and `./x` may have no JavaScript beside it. Tried last, so a package that
+  // ships both still resolves to the file a consumer actually loads.
+  const typescript = /\.js$/.test(path)
+    ? [path.replace(/\.js$/, ".ts"), path.replace(/\.js$/, ".tsx")]
+    : [];
+  const withExtension = /\.(js|mjs|cjs|json|jsx|ts|tsx|mts|cts)$/.test(path);
+  if (withExtension) return [path, ...typescript];
   return [
     path,
     `${path}.js`,
@@ -105,6 +111,10 @@ function candidatePaths(base: string): string[] {
     `${path}/index.js`,
     `${path}/index.mjs`,
     `${path}/index.cjs`,
+    `${path}.ts`,
+    `${path}.tsx`,
+    `${path}/index.ts`,
+    `${path}/index.tsx`,
   ];
 }
 

@@ -31,6 +31,14 @@ export type HostReadiness = {
   hasRunner: boolean;
   /** The npm script that would run them, when there is one. */
   testScript: string | null;
+  /**
+   * A test command this project already uses that cannot run what we write.
+   *
+   * Generated tests are Vitest, so `tsx --test` leaves `hasRunner` false, and that
+   * is correct. Saying "nothing here runs tests" about it is not. Found on `lmnr`,
+   * whose `pnpm test` runs a real suite.
+   */
+  otherRunner: string | null;
 };
 
 /** Packages every generated test file imports. */
@@ -75,8 +83,28 @@ export function hostReadiness(directory: string): HostReadiness {
     (value) => typeof value === "string" && RUNNERS.some((r) => value.includes(r)),
   );
   const installed = RUNNERS.some((r) => r !== "node:test" && packageDirectory(r, directory) !== null);
+  const nativeRunner =
+    Object.values(scripts).find((value): value is string => typeof value === "string" && NATIVE_TEST_RUNNER.test(value)) ??
+    null;
 
-  return { missing, hasRunner: scriptRuns || installed, testScript };
+  return { missing, hasRunner: scriptRuns || installed, testScript, otherRunner: nativeRunner };
+}
+
+/** Node's built-in runner, however it is reached. It has no package to look for. */
+const NATIVE_TEST_RUNNER = /(?:^|[\s;&|])(?:node|tsx|bun)\s(?:[^;&|]*\s)?--test(?:\s|$)/;
+
+/**
+ * The install command for the package manager this project already uses.
+ *
+ * Told by its lockfile. Telling a pnpm project to run `npm install` writes a second
+ * lockfile beside the real one and rebuilds the whole tree.
+ */
+export function installCommand(directory: string, packages: readonly string[]): string {
+  const names = packages.join(" ");
+  if (existsSync(join(directory, "pnpm-lock.yaml"))) return `pnpm add -D ${names}`;
+  if (existsSync(join(directory, "yarn.lock"))) return `yarn add -D ${names}`;
+  if (existsSync(join(directory, "bun.lock")) || existsSync(join(directory, "bun.lockb"))) return `bun add -d ${names}`;
+  return `npm install -D ${names}`;
 }
 
 /**
@@ -91,15 +119,20 @@ export function readinessNotes(readiness: HostReadiness, directory: string): str
     out.push(`These files import ${readiness.missing.join(" and ")}, which this project cannot resolve.`);
     out.push(`Until you install them, a type-check here will fail:`);
     out.push("");
-    out.push(`    npm install -D ${readiness.missing.join(" ")}`);
+    out.push(`    ${installCommand(directory, readiness.missing)}`);
   }
 
   if (!readiness.hasRunner) {
     if (out.length > 0) out.push("");
-    out.push(`Nothing in this project runs tests, so these will never execute — and a suite`);
-    out.push(`that cannot fail is the one thing this was meant to avoid. Add a runner:`);
+    if (readiness.otherRunner !== null) {
+      out.push(`This project tests with \`${readiness.otherRunner}\`, which cannot run these: they are`);
+      out.push(`Vitest suites. Vitest can sit beside it and run only these files:`);
+    } else {
+      out.push(`Nothing in this project runs tests, so these will never execute — and a suite`);
+      out.push(`that cannot fail is the one thing this was meant to avoid. Add a runner:`);
+    }
     out.push("");
-    out.push(`    npm install -D vitest`);
+    out.push(`    ${installCommand(directory, ["vitest"])}`);
     out.push(`    npm pkg set scripts.test="vitest run"`);
   } else if (readiness.testScript !== null) {
     if (out.length > 0) out.push("");

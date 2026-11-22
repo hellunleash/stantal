@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { it, describe, expect, test } from "vitest";
 import { scriptedCaller, type CallRequest, type ToolChoice } from "./behaviour/caller.js";
 import type { Intent } from "./behaviour/intent.js";
 import { memoryRepoSource, type RepoSource } from "./blast/repo.js";
@@ -283,7 +283,9 @@ describe("Layer 2 in the verdict", () => {
     // Two rates measured off the same contract can differ by chance alone, so
     // running this would only ever manufacture a finding.
     expect(caller.calls).toHaveLength(0);
-    expect(result.surfaces[0]?.behaviour).toBeNull();
+    // Said rather than silent, since `null` means nobody asked for this layer.
+    expect(result.surfaces[0]?.behaviour?.skipped[0]?.reason).toContain("identical on both sides");
+    expect(result.surfaces[0]?.behaviour?.findings).toEqual([]);
     expect(result.verdict).toBe("clean");
   });
 
@@ -575,5 +577,28 @@ describe("an API change, met by the code that calls it", () => {
 
     expect(report.verdict).toBe("structurally-breaking");
     expect(report.breaks).toEqual([]);
+  });
+});
+
+describe("a headline about an entry point", () => {
+  const MANIFEST = JSON.stringify({ name: "@example/pack", version: "1.0.0", exports: { "./pack": "./pack.js" } });
+  const TOOLS = 'export const tools = [{ name: "search", description: "Search.", inputSchema: { type: "object" } }];';
+
+  it("does not call an entry point gone when only its tools left", async () => {
+    const result = await report(
+      { "package.json": MANIFEST, "pack.js": TOOLS },
+      { "package.json": MANIFEST, "pack.js": "export const nothing = 1;" },
+    );
+    expect(result.headline).toContain("still exists");
+    expect(result.headline).not.toContain("no longer exists");
+  });
+
+  it("does when the package stopped exporting it", async () => {
+    const empty = JSON.stringify({ name: "@example/pack", version: "1.0.0", exports: { "./other": "./other.js" } });
+    const result = await report(
+      { "package.json": MANIFEST, "pack.js": TOOLS },
+      { "package.json": empty, "other.js": "export const nothing = 1;" },
+    );
+    expect(result.headline).toContain("no longer exists");
   });
 });

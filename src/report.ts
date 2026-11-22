@@ -283,8 +283,16 @@ function headlineFor(report: Report): string {
     return `${worst?.headline}${tail}.`;
   }
 
+  // Two different claims. The file can still be there and still be imported, with
+  // no tool left in it, and telling somebody it is gone sends them after a break
+  // that does not exist. Found on `better-auth`, which still exports the path.
   const withdrawn = surfaces.find((s) => s.comparison.kind === "surface_withdrawn");
-  if (withdrawn) return `The \`${withdrawn.subpath}\` entry point no longer exists.`;
+  if (withdrawn) {
+    const stillThere = !isPresent(withdrawn.to) && withdrawn.to.absence.reason === "no_descriptors";
+    return stillThere
+      ? `The \`${withdrawn.subpath}\` entry point still exists and no longer declares any tools.`
+      : `The \`${withdrawn.subpath}\` entry point no longer exists.`;
+  }
 
   if (report.verdict === "unreadable") {
     const blocked = surfaces.filter((s) => verdictForSurface(s) === "unreadable").map((s) => s.subpath);
@@ -307,6 +315,8 @@ function headlineFor(report: Report): string {
  * That is the same contract the judge holds, and it is what keeps the promise
  * that a first `npx` run works with no account and no key.
  */
+export const CONTRACT_UNCHANGED = "the contract is identical on both sides, so there is nothing for a model to compare";
+
 async function behaviourFor(
   from: SurfaceResult,
   to: SurfaceResult,
@@ -338,10 +348,6 @@ async function behaviourFor(
   // looks at. Comparing a contract against itself can manufacture a finding and
   // can never earn one. Compared on the wire form because that is exactly what
   // the model sees; anything the model is not shown cannot move what it does.
-  if (JSON.stringify(wireTools(from.contract)) === JSON.stringify(wireTools(to.contract))) {
-    return null;
-  }
-
   const skip = (reason: string): RunResult => ({
     findings: [],
     skipped: [{ intentId: "(corpus)", reason }],
@@ -352,6 +358,12 @@ async function behaviourFor(
     corpus: 0,
     stats: { hits: 0, misses: 0, writes: 0 },
   });
+
+  // Said, not silent. `behaviour: null` means nobody asked, and somebody who typed
+  // `--behaviour` and got `caller: none` cannot tell this from a missing key.
+  if (JSON.stringify(wireTools(from.contract)) === JSON.stringify(wireTools(to.contract))) {
+    return skip(CONTRACT_UNCHANGED);
+  }
 
   let intents: readonly Intent[];
   try {
@@ -782,7 +794,11 @@ function foldReport(input: {
     // and "a model looked and found nothing" is the opposite claim to "nothing
     // was measured". "none" therefore covers not asked for, asked for with no
     // key, and asked for but nothing to ask about.
-    caller: surfaces.some((s) => s.behaviour !== null) ? (input.caller?.id ?? "none") : "none",
+    // Named only when a model was put in front of something. A surface skipped
+    // because nothing changed asked no model anything.
+    caller: surfaces.some((s) => s.behaviour !== null && s.behaviour.skipped[0]?.reason !== CONTRACT_UNCHANGED)
+      ? (input.caller?.id ?? "none")
+      : "none",
     // Layer 3 runs last, on the findings the earlier layers produced. It is the
     // only layer that reads private code, so it runs only when a repo was
     // handed over — never because one happened to be the working directory.

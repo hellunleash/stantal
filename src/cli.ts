@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { describeAbsence, isEvidencedAbsence, isPresent, type SurfaceResult } from "./contract/surface.js";
 import { labelFor, parseTarget, readLiveServer, type LiveTarget } from "./extract/live.js";
 import { callerFromEnv } from "./behaviour/callers.js";
@@ -10,7 +10,7 @@ import { behaviourCacheFromEnv } from "./behaviour/run.js";
 import type { Judge } from "./prose/judge.js";
 import { judgeFromEnv } from "./prose/judges.js";
 import { fsJsonSource, fsRepoSource, gitIgnored, withoutFiles, type RepoSource } from "./blast/repo.js";
-import { discoverHostContracts } from "./host/discover.js";
+import { discoverRepoContracts, type NotOpened } from "./host/source.js";
 import { ranked, readTraces, type UsageProfile } from "./usage/otel.js";
 import { saveSnapshots, snapshotHostContracts } from "./host/snapshot.js";
 import { baselineWouldBeIgnored } from "./host/baseline.js";
@@ -36,7 +36,7 @@ import {
 import { assertionsFromContract, assertionsFromReport } from "./emit/assertions.js";
 import { emitTests, type EmitTarget, type WrittenFile } from "./emit/write.js";
 import { testFileName } from "./emit/vitest.js";
-import { hostReadiness, readinessNotes } from "./emit/host.js";
+import { hostReadiness, installCommand, readinessNotes } from "./emit/host.js";
 import { setupRunner, CONTRACT_SCRIPT } from "./emit/runner.js";
 import { extractFromModule } from "./extract/module.js";
 import { exportedSubpaths, fsPackageSource } from "./extract/package-source.js";
@@ -48,9 +48,10 @@ import { canApply } from "./patch/taxonomy.js";
 import { renderHtml } from "./verdict/html.js";
 import { publishableReport } from "./verdict/publish.js";
 import { AGENTS, agentById } from "./connect/agents.js";
-import { detectAgents, install, runAgent, type DetectedAgent, type InstallResult } from "./connect/install.js";
+import { detectAgents, install, installWarnings, runAgent, type DetectedAgent, type InstallResult } from "./connect/install.js";
 import { writeAgentsMd, type WriteAgentsResult } from "./connect/agents-md.js";
 import { serveStdio } from "./serve/mcp.js";
+import { ENV_FILES, loadDotEnv } from "./env.js";
 import {
   auditProject,
   auditForAgent,
@@ -61,6 +62,8 @@ import {
   isUnreachable,
   rangeHolds,
   reachCount,
+  ENABLE_AI_LAYERS,
+  type AiLayer,
   type AuditEntry,
   type AuditResult,
 } from "./audit.js";
@@ -315,19 +318,6 @@ function ownVersion(): string {
  * Best effort and deliberately silent. A key is optional everywhere in this
  * tool, so a missing or malformed file is not a reason to stop.
  */
-const ENV_FILES = [".env.local", ".env"] as const;
-
-function loadDotEnv(): void {
-  const load = (process as NodeJS.Process & { loadEnvFile?: (path: string) => void }).loadEnvFile;
-  if (typeof load !== "function") return; // Node older than 20.12
-  for (const file of ENV_FILES) {
-    try {
-      load(file);
-    } catch {
-      // No file, or unreadable. Both are normal.
-    }
-  }
-}
 
 /** Whether an env file exists here that we did not get a key out of. */
 function envFileWithoutAKey(): string | null {
@@ -866,8 +856,14 @@ function runConnect(
     return 2;
   }
 
+  const warnings = installWarnings(
+    directory,
+    gitIgnored(directory, [briefing.file]).has(briefing.file),
+    installed[0]?.file ?? ".mcp.json",
+  );
+
   if (values.json === true) {
-    process.stdout.write(`${JSON.stringify({ directory, version, installed, briefing }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ directory, version, installed, briefing, warnings }, null, 2)}\n`);
     return 0;
   }
 
@@ -892,6 +888,7 @@ function runConnect(
   );
   out.push(`    ${dim("what your agent reads before it does anything — delete the block to opt out")}`);
   out.push("");
+  for (const warning of warnings) out.push(`  ${yellow("heads up")}  ${warning}`, "");
 
   // Something to read on the first run.
   //
@@ -922,8 +919,11 @@ function runConnect(
   // this is real", which is close to the opposite of what it means.
   const provider = judgeName();
   if (provider === null) {
-    out.push(`  Judgement calls will read "unconfirmed". To have a model settle them, set`);
-    out.push(`  ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY. Your key, your bill.`);
+    out.push(`  No model key was found, so the two AI layers will not run: the judge, which`);
+    out.push(`  settles judgement calls, and Layer 2, which runs a real model against each upgrade.`);
+    out.push(`  To turn them on, put ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY in`);
+    out.push(`  .env.local, and keep it out of git. Or leave it, and they are skipped.`);
+    out.push(`  Your key, your bill.`);
     const file = envFileWithoutAKey();
     if (file !== null) {
       // A key in a file we read but did not recognise looks identical to no key
@@ -931,7 +931,7 @@ function runConnect(
       out.push(`  ${dim(`${file} was read and holds none of those names.`)}`);
     }
   } else {
-    out.push(`  Judgement calls will be settled by ${provider}.`);
+    out.push(`  The AI layers will run on ${provider} when your agent runs the audit.`);
   }
   out.push("");
   process.stdout.write(out.join("\n"));
@@ -1543,6 +1543,7 @@ async function runSnapshot(
     "exclude-when"?: string[] | undefined;
   },
   judge: Judge | null,
+  behaviour: BehaviourOptions | undefined,
 ): Promise<number> {
   const documents = fsJsonSource(root);
 
@@ -1558,11 +1559,8 @@ async function runSnapshot(
   }
 
   if (values.save === true) {
-    const found = discoverHostContracts(documents, {
-      fieldsKey: values["fields-at"],
-      ignored: gitIgnored(root, documents.files()),
-    });
-    const written = saveSnapshots(root, documents, found.contracts);
+    const { discovery: found, repo } = discoverRepoContracts(root, documents, { fieldsKey: values["fields-at"] });
+    const written = saveSnapshots(root, repo, found.contracts);
     if (values.json === true) {
       process.stdout.write(`${JSON.stringify({ discovery: found, written }, null, 2)}
 `);
@@ -1580,6 +1578,7 @@ async function runSnapshot(
     root,
     repo: documents,
     judge,
+    ...(behaviour === undefined ? {} : { behaviour }),
     ...(values["fields-at"] !== undefined ? { fieldsKey: values["fields-at"] } : {}),
     ...(excludeWhen.length > 0 ? { excludeWhen } : {}),
   });
@@ -1651,14 +1650,30 @@ function renderSaved(
   return `${out.join("\n")}\n`;
 }
 
+/** A language nobody opened. Printed so "none found" cannot stand in for it. */
+function renderNotOpened(notOpened: readonly NotOpened[]): string[] {
+  if (notOpened.length === 0) return [];
+  const list = notOpened.map((n) => `${n.files} ${n.extension}`).join(", ");
+  return [`  ${yellow("not opened")}  ${list} ${dim("file(s). Tools defined there were not looked for.")}`, ""];
+}
+
 function renderSnapshot(result: Awaited<ReturnType<typeof snapshotHostContracts>>): string {
   const { discovery, entries } = result;
-  const out: string[] = ["", `  ${bold("contracts this repository writes")}  ${dim(`${discovery.scanned} document(s) read`)}`, ""];
+  const out: string[] = ["", `  ${bold("contracts this repository writes")}  ${dim(`${discovery.scanned} file(s) read`)}`, ""];
 
   if (entries.length === 0) {
     // "None found" is a claim about the repository. With a gap on record it is
     // a claim we have not earned, so the line says what happened instead.
-    out.push(`  ${dim(discovery.notes.length > 0 ? "none could be read" : "none found")}`, "");
+    out.push(
+      `  ${dim(
+        discovery.notes.length > 0
+          ? "none could be read"
+          : discovery.notOpened.length > 0
+            ? "none found in the files we can read"
+            : "none found",
+      )}`,
+      "",
+    );
   }
 
   for (const entry of entries) {
@@ -1700,6 +1715,7 @@ function renderSnapshot(result: Awaited<ReturnType<typeof snapshotHostContracts>
     out.push(`  ${yellow("note")}  ${note.where} ${dim(note.detail)}`);
   }
   if (discovery.notes.length > 0) out.push("");
+  out.push(...renderNotOpened(discovery.notOpened));
 
   return `${out.join("\n")}\n`;
 }
@@ -2016,6 +2032,8 @@ async function runAudit(
     out?: string | undefined;
   },
   judge: Judge | null,
+  behaviour: BehaviourOptions | undefined,
+  behaviourRequested: boolean,
 ): Promise<number> {
   const directory = values.directory ?? process.cwd();
   const quiet = values.json === true;
@@ -2029,6 +2047,8 @@ async function runAudit(
     directory,
     registry: pacoteRegistry(),
     judge,
+    behaviourRequested,
+    ...(behaviour === undefined ? {} : { behaviour }),
     ...(values.repo === undefined ? {} : { repo: values.repo }),
     ...(values.usage === undefined ? {} : { usage: values.usage }),
     ...(values.cache !== undefined ? { cacheRoot: values.cache } : {}),
@@ -2062,16 +2082,30 @@ async function runAudit(
 }
 
 function renderAudit(result: AuditResult, verdict: ReturnType<typeof auditVerdict>): string {
-  const out: string[] = ["", `  ${bold("stantal")}  ${dim(result.directory)}`, ""];
+  const out: string[] = ["", `  ${bold("stantal")}  ${dim(result.directory)}`, "", ...renderAiLayers(result)];
+
+  if (result.otherManifests.length > 0) {
+    // Above everything. The rest of this report is about a directory that declares
+    // nothing, and "nothing here can be affected" would be false about the repo.
+    out.push(
+      `  ${yellow("no package.json here")}  ${dim("run this from where the dependencies are declared:")}`,
+      ...result.otherManifests.slice(0, 8).map((path) => `    ${path}`),
+      "",
+    );
+  }
 
   if (result.entries.length === 0) {
     out.push(`  ${dim(`${result.declared} dependency/ies, none of which hand a model tools`)}`, "");
     if (result.authored.length === 0) {
-      out.push(
-        `  ${green("Nothing here can be affected by contract drift.")}`,
-        `  ${dim("A normal result. It is not a claim that every dependency was readable.")}`,
-        "",
-      );
+      const gaps = result.unread.length > 0 || result.authoredNotOpened.length > 0 || result.otherManifests.length > 0;
+      out.push(...renderUnread(result));
+      if (!gaps) {
+        out.push(
+          `  ${green("Nothing here can be affected by contract drift.")}`,
+          `  ${dim("A normal result. It is not a claim that every dependency was readable.")}`,
+          "",
+        );
+      }
       return out.join("\n");
     }
     // Not clean, and the difference matters: no dependency hands a model tools,
@@ -2079,7 +2113,7 @@ function renderAudit(result: AuditResult, verdict: ReturnType<typeof auditVerdic
     // can be affected" would be false about the one that can. The plan is
     // printed too — a listing with no next step leaves the reader to work out
     // what to do about it, which is the job this command exists to do.
-    out.push(...renderAuthored(result), "", ...renderSteps(result));
+    out.push(...renderAuthored(result), "", ...renderUnread(result), ...renderSteps(result));
     return out.join("\n");
   }
 
@@ -2095,9 +2129,50 @@ function renderAudit(result: AuditResult, verdict: ReturnType<typeof auditVerdic
   for (const entry of result.entries) out.push(...renderAuditEntry(entry));
 
   if (result.authored.length > 0) out.push(...renderAuthored(result), "");
+  out.push(...renderUnread(result));
 
   out.push(...renderSteps(result));
   return out.join("\n");
+}
+
+/** Everything the run did not get to look at, so a clean line cannot be overread. */
+function renderUnread(result: AuditResult): string[] {
+  const out: string[] = [];
+  if (result.unread.length > 0) {
+    const names = result.unread.slice(0, 6).map((u) => u.package).join(", ");
+    const more = result.unread.length > 6 ? ` and ${result.unread.length - 6} more` : "";
+    out.push(
+      `  ${yellow("not cleared")}  ${names}${more} ${dim("hold code we could not follow, so nothing is claimed about them")}`,
+      "",
+    );
+  }
+  out.push(...renderNotOpened(result.authoredNotOpened));
+  return out;
+}
+
+/**
+ * Which of the two model layers ran. At the top, because nothing below reads any
+ * differently when they did not, and somebody who never sees this line assumes
+ * the whole tool looked.
+ */
+function renderAiLayers(result: AuditResult): string[] {
+  const line = (label: string, layer: AiLayer): string => {
+    const state =
+      layer.status === "ran"
+        ? green(`ran on ${layer.model}`)
+        : layer.status === "nothing_to_do"
+          ? dim(`ready on ${layer.model}`)
+          : yellow(layer.status === "failed" ? "failed" : "did not run");
+    return `    ${label.padEnd(9)} ${state}  ${dim(layer.detail)}`;
+  };
+  const out = [`  ${bold("AI layers")}`, line("judge", result.ai.judge), line("Layer 2", result.ai.behaviour)];
+  if (result.ai.judge.status === "no_key" || result.ai.behaviour.status === "no_key") {
+    out.push(`    ${dim(`to turn them on, ${ENABLE_AI_LAYERS}`)}`);
+  } else if (result.ai.behaviour.status === "not_requested") {
+    out.push(`    ${dim("add --behaviour to run Layer 2 as well")}`);
+  }
+  out.push("");
+  return out;
 }
 
 function renderSteps(result: AuditResult): string[] {
@@ -2235,12 +2310,15 @@ function nextSteps(result: AuditResult): NextStep[] {
 
   if (result.readiness.missing.length > 0) {
     steps.push({
-      action: `npm install -D ${result.readiness.missing.join(" ")}`,
-      why: "the contract tests import these, and nothing here can resolve them yet",
+      action: installCommand(result.directory, result.readiness.missing),
+      why:
+        result.readiness.otherRunner === null
+          ? "the contract tests import these, and nothing here can resolve them yet"
+          : `the contract tests are Vitest suites, which \`${result.readiness.otherRunner}\` cannot run. Vitest sits beside it`,
     });
   } else if (!result.readiness.hasRunner) {
     steps.push({
-      action: "npm install -D vitest",
+      action: installCommand(result.directory, ["vitest"]),
       why: "nothing in this project can run a test suite, so nothing would run these either",
     });
   }
@@ -3124,11 +3202,13 @@ GEMINI_API_KEY). Continuing without Layer 2.
         ...(concurrency === undefined ? {} : { concurrency }),
       },
       judge,
+      behaviour,
+      values.behaviour === true,
     );
   }
 
   if (positionals[0] === "snapshot") {
-    return runSnapshot(positionals[1] ?? values.directory ?? ".", values, judge);
+    return runSnapshot(positionals[1] ?? values.directory ?? ".", values, judge, behaviour);
   }
 
   if (positionals[0] === "live") {
@@ -3163,7 +3243,9 @@ GEMINI_API_KEY). Continuing without Layer 2.
   }
 
   if (positionals[0] === "mcp") {
-    await serveStdio({ judge, version: ownVersion() });
+    // No judge handed in, unless the user turned it off. The server reads the
+    // project's key on each audit, so adding one later needs no restart.
+    await serveStdio({ ...(values["no-judge"] === true ? { judge: null } : {}), version: ownVersion() });
     return 0;
   }
 
@@ -3213,12 +3295,25 @@ GEMINI_API_KEY). Continuing without Layer 2.
   }
 }
 
-// Run only when invoked directly, so tests can import `main` without it firing.
-// Compared as file URLs because a bare path comparison does not survive Windows.
-const invokedDirectly =
-  process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url;
+/**
+ * Whether this module is the script node was started with.
+ *
+ * Compared after resolving links on both sides. An installed `bin` is usually
+ * reached through one: pnpm links every package into `node_modules`, and a POSIX
+ * `.bin` entry is a symlink. Node keeps the link in `argv[1]` and resolves it in
+ * `import.meta.url`, so comparing them as written runs nothing and exits 0.
+ */
+export function isEntryPoint(argv1: string | undefined, moduleUrl: string): boolean {
+  if (argv1 === undefined) return false;
+  try {
+    return realpathSync(argv1) === realpathSync(fileURLToPath(moduleUrl));
+  } catch {
+    return false;
+  }
+}
 
-if (invokedDirectly) {
+// Run only when invoked directly, so tests can import `main` without it firing.
+if (isEntryPoint(process.argv[1], import.meta.url)) {
   main(process.argv.slice(2)).then(
     (code) => {
       process.exitCode = code;

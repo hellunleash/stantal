@@ -14,7 +14,7 @@ import {
   type Surface,
   type Tool,
 } from "../contract/types.js";
-import { evaluate, isUnresolved } from "./js-literal.js";
+import { evaluate, isUnresolved, unwrapTypeScript } from "./js-literal.js";
 import { ModuleGraph, type ParsedModule } from "./module-bindings.js";
 import { resolveEntryPoint, type EntryCondition, type PackageSource } from "./package-source.js";
 import { looksLikeZod, readZodSchema, zodNamespaces, type ZodContext } from "./zod-schema.js";
@@ -173,10 +173,84 @@ function isDescriptor(node: AnyNode): node is ObjectExpression {
   if (node.type !== "ObjectExpression") return false;
   const keys = propertyMap(node);
   if (!keys.has("name")) return false;
+  if (isOpenApiParameter(keys) || hasListForParameters(keys)) return false;
+  // The same structured-output format as `structuredOutputFormat`, in the form the
+  // Responses API takes it, with the type sitting beside the name.
+  const type = keys.get("type");
+  if (type?.type === "Literal" && type.value === "json_schema") return false;
+  // `{ name, schema }` with nothing else is how a database table or an enum is
+  // described: `drizzle-orm` has it on 147 entry points. Prose is what says this one
+  // is written for a caller. The other keys are tool vocabulary and stand alone.
+  if (!keys.has("description") && !LITERAL_SCHEMA_KEYS.some((key) => key !== "schema" && keys.has(key))) return false;
   // The stricter set on purpose. A bare object literal has no registration call
   // vouching for it, and `{ name, input }` is an ordinary shape for things that
   // are not tools at all — a form field, a test case, a CLI argument.
   return LITERAL_SCHEMA_KEYS.some((key) => keys.has(key));
+}
+
+/**
+ * The structured-output format, under the key every provider API gives it.
+ *
+ * ```js
+ * response_format: { type: "json_schema", json_schema: { name, description, schema, strict } }
+ * ```
+ *
+ * A name, prose and a schema, describing the shape of the model's answer. It is
+ * never a tool. Every AI SDK provider sends it, so each of them read as declaring
+ * a tool whose name could not be read.
+ */
+function structuredOutputFormat(node: AnyNode): AnyNode | null {
+  if (node.type !== "Property" || node.computed) return null;
+  const key = node.key.type === "Identifier" ? node.key.name : node.key.type === "Literal" ? node.key.value : null;
+  return key === "json_schema" || key === "jsonSchema" ? (node.value as AnyNode) : null;
+}
+
+/** Where OpenAPI lets a parameter live. Its own vocabulary, and no tool format uses it. */
+const OPENAPI_PARAMETER_LOCATIONS = new Set(["query", "path", "header", "cookie", "body", "formData"]);
+
+/**
+ * One parameter of an HTTP endpoint, documented in OpenAPI's own shape.
+ *
+ * ```js
+ * { name: "id_token_hint", in: "query", description: "...", required: false, schema: { type: "string" } }
+ * ```
+ *
+ * It has a name, prose and a schema, and it is not a tool. `better-auth` ships
+ * these in the metadata of every endpoint, which read as 46 tools across 17 entry
+ * points. Layer 2 then wrote requests against them and reported 26 `measured`
+ * findings about models losing tools no model was ever given. So this is the
+ * misread that does the most damage: the layers above it trust what they are
+ * handed, and a model will happily confirm a contract that does not exist.
+ *
+ * `in` is the discriminator because it is required by the OpenAPI spec and means
+ * nothing in any tool format.
+ */
+function isOpenApiParameter(keys: ReadonlyMap<string, Expression>): boolean {
+  const location = keys.get("in");
+  return (
+    location !== undefined &&
+    location.type === "Literal" &&
+    typeof location.value === "string" &&
+    OPENAPI_PARAMETER_LOCATIONS.has(location.value)
+  );
+}
+
+/**
+ * `parameters` written as a list, which is not a schema in any tool format.
+ *
+ * ```js
+ * cli({ name: "watch", parameters: ["<script path>"], flags, help })
+ * { name: "arrayMap", parameters: [{ name: "func", type: "lambda" }], returnType: "Array(T)" }
+ * ```
+ *
+ * The first is a command in `tsx`. The second is a ClickHouse function signature
+ * for an editor's autocomplete, 131 of them in `lmnr`, and an API reference has the
+ * same shape. A tool's `parameters` is a JSON Schema, an object or an expression
+ * that builds one. Reading a list as one also yields a tool with no parameters at
+ * all, which is false even when the rest is right.
+ */
+function hasListForParameters(keys: ReadonlyMap<string, Expression>): boolean {
+  return keys.get("parameters")?.type === "ArrayExpression";
 }
 
 /**
@@ -272,7 +346,12 @@ function boundParameters(node: AnyNode): string[] {
   for (const param of params) {
     if (!isNode(param)) continue;
     if (param.type === "Identifier") names.push(param.name);
-    else if (param.type === "AssignmentPattern" && param.left.type === "Identifier") names.push(param.left.name);
+    else if (param.type === "ObjectPattern") {
+      // `function prepare({ tools })`, which is a parameter by any other name.
+      for (const property of param.properties) {
+        if (property.type === "Property" && property.value.type === "Identifier") names.push(property.value.name);
+      }
+    } else if (param.type === "AssignmentPattern" && param.left.type === "Identifier") names.push(param.left.name);
     else if (param.type === "RestElement" && param.argument.type === "Identifier") names.push(param.argument.name);
   }
   return names;
@@ -312,6 +391,20 @@ function isFactory(site: DescriptorSite, params: ReadonlySet<string>): boolean {
   return root !== null && params.has(root);
 }
 
+/** What a `for...of` runs over, seeing through `Object.entries(tools)` and its kin. */
+function iteratedRoot(node: Expression): string | null {
+  if (
+    node.type === "CallExpression" &&
+    node.callee.type === "MemberExpression" &&
+    node.callee.object.type === "Identifier" &&
+    node.callee.object.name === "Object"
+  ) {
+    const [only] = node.arguments;
+    return only === undefined || only.type === "SpreadElement" ? null : rootIdentifier(only);
+  }
+  return rootIdentifier(node);
+}
+
 /** The walk, carrying the parameter names bound by each enclosing function. */
 function walkScoped(root: AnyNode, visit: (node: AnyNode, params: ReadonlySet<string>) => void): void {
   const stack: Array<{ node: AnyNode; params: ReadonlySet<string> }> = [{ node: root, params: new Set() }];
@@ -325,6 +418,20 @@ function walkScoped(root: AnyNode, visit: (node: AnyNode, params: ReadonlySet<st
     if (isFunctionNode(node)) {
       const bound = boundParameters(node);
       if (bound.length > 0) params = new Set([...frame.params, ...bound]);
+    }
+    // `for (const tool of tools)`, where `tools` was handed in. Every AI SDK provider
+    // converts the caller's tools this way: `{ name: tool.name, parameters: tool.inputSchema }`.
+    // That renders a contract somebody else declared. Only a loop over something the
+    // function was given: a loop over its own data may be building real tools.
+    if (node.type === "ForOfStatement" && node.left.type === "VariableDeclaration") {
+      const target = node.left.declarations[0]?.id;
+      const over = iteratedRoot(node.right as Expression);
+      if (target !== undefined && over !== null && params.has(over)) {
+        // `for (const [name, tool] of Object.entries(tools))` binds two.
+        const bound = target.type === "ArrayPattern" ? target.elements : [target];
+        const names = bound.flatMap((element) => (element?.type === "Identifier" ? [element.name] : []));
+        params = new Set([...params, ...names]);
+      }
     }
 
     for (const value of Object.values(node)) {
@@ -487,6 +594,198 @@ function classSites(module: ParsedModule): DescriptorSite[] {
   return sites;
 }
 
+/**
+ * What each module calls the registration helpers it imported.
+ *
+ * Matched on the imported name for the reason `registrationImport` gives: a
+ * consumer may write `import { tool as makeTool }`, and the local name is theirs.
+ */
+const HELPER_NAMES = new WeakMap<ParsedModule, Set<string>>();
+
+function helperNames(module: ParsedModule): Set<string> {
+  let found = HELPER_NAMES.get(module);
+  if (found !== undefined) return found;
+  found = new Set(REGISTRATION_METHODS);
+  for (const statement of module.program.body) {
+    if (statement.type !== "ImportDeclaration") continue;
+    for (const specifier of statement.specifiers) {
+      if (specifier.type !== "ImportSpecifier") continue;
+      const imported = specifier.imported.type === "Identifier" ? specifier.imported.name : specifier.imported.value;
+      if (typeof imported === "string" && REGISTRATION_METHODS.has(imported)) found.add(specifier.local.name);
+    }
+  }
+  HELPER_NAMES.set(module, found);
+  return found;
+}
+
+/**
+ * The object inside `tool({ description, inputSchema })`, for the form with no name.
+ *
+ * This is how the Vercel AI SDK declares a tool, so it is how a very large share
+ * of the code handing a model tools is written:
+ *
+ * ```ts
+ * const tools = {
+ *   readFile: tool({ description: "Read a file.", inputSchema: z.object({ path: z.string() }) }),
+ * };
+ * ```
+ *
+ * The name is whatever the result is filed under, so nothing inside the call says
+ * it, and `callSite` rightly declines a bare call that does not name itself. The
+ * caller supplies the name from the record key or the variable.
+ */
+function namelessHelperArgument(raw: AnyNode, module: ParsedModule): ObjectExpression | null {
+  const node = unwrapTypeScript(raw);
+  if (node.type !== "CallExpression") return null;
+
+  const callee = node.callee;
+  const named =
+    callee.type === "Identifier"
+      ? helperNames(module).has(callee.name)
+      : callee.type === "MemberExpression" &&
+        !callee.computed &&
+        callee.property.type === "Identifier" &&
+        REGISTRATION_METHODS.has(callee.property.name);
+  if (!named) return null;
+
+  const [only, ...rest] = node.arguments;
+  if (only === undefined || rest.length > 0 || only.type !== "ObjectExpression") return null;
+
+  const keys = propertyMap(only);
+  if (keys.has("name")) return null;
+  return keys.has("description") || SCHEMA_KEYS.some((key) => keys.has(key)) ? only : null;
+}
+
+const LEVEL_HELPERS = new WeakMap<ParsedModule, Map<string, ObjectExpression>>();
+
+/**
+ * The object a function hands to `tool()` and returns.
+ *
+ * ```js
+ * const searchMemoriesTool = (apiKey, config) => {
+ *   const client = connect(apiKey, config);
+ *   return tool({ description: "...", inputSchema: z.object({...}), execute: ... });
+ * };
+ * ```
+ *
+ * The usual form when a tool closes over a client. `@supermemory/tools` writes all
+ * of its tools this way, which is why `./ai-sdk` read as unreadable in 45 of 49
+ * releases. Only a top-level `return`, so a function that builds one of several
+ * things by branching stays a gap.
+ */
+function returnedHelperArgument(node: AnyNode, module: ParsedModule): ObjectExpression | null {
+  if (!isFunctionNode(node)) return null;
+  const body = (node as unknown as { body: AnyNode }).body;
+  if (body.type !== "BlockStatement") return namelessHelperArgument(body, module);
+  const returned = body.body.filter((statement) => statement.type === "ReturnStatement");
+  const only = returned.length === 1 ? returned[0] : undefined;
+  return only?.type === "ReturnStatement" && only.argument ? namelessHelperArgument(only.argument as AnyNode, module) : null;
+}
+
+const RETURNING_HELPERS = new WeakMap<ParsedModule, Map<string, ObjectExpression>>();
+
+/** Module-level functions that return a tool, for `{ search: searchTool(key) }`. */
+function moduleLevelToolFunctions(module: ParsedModule): Map<string, ObjectExpression> {
+  const cached = RETURNING_HELPERS.get(module);
+  if (cached !== undefined) return cached;
+  const out = new Map<string, ObjectExpression>();
+  RETURNING_HELPERS.set(module, out);
+  for (const statement of module.program.body) {
+    const declaration =
+      statement.type === "ExportNamedDeclaration" && statement.declaration ? statement.declaration : statement;
+    if (declaration.type === "FunctionDeclaration" && declaration.id) {
+      const argument = returnedHelperArgument(declaration, module);
+      if (argument !== null) out.set(declaration.id.name, argument);
+    }
+    if (declaration.type !== "VariableDeclaration") continue;
+    for (const declarator of declaration.declarations) {
+      if (declarator.id.type !== "Identifier" || !declarator.init) continue;
+      const argument = returnedHelperArgument(declarator.init as AnyNode, module);
+      if (argument !== null) out.set(declarator.id.name, argument);
+    }
+  }
+  return out;
+}
+
+/** Module-level `const read = tool({...})`, so a record can refer to it by name. */
+function moduleLevelHelpers(module: ParsedModule): Map<string, ObjectExpression> {
+  const cached = LEVEL_HELPERS.get(module);
+  if (cached !== undefined) return cached;
+  const out = new Map<string, ObjectExpression>();
+  LEVEL_HELPERS.set(module, out);
+  for (const statement of module.program.body) {
+    const declaration =
+      statement.type === "ExportNamedDeclaration" && statement.declaration ? statement.declaration : statement;
+    if (declaration.type !== "VariableDeclaration") continue;
+    for (const declarator of declaration.declarations) {
+      if (declarator.id.type !== "Identifier" || !declarator.init) continue;
+      const argument = namelessHelperArgument(declarator.init as AnyNode, module);
+      if (argument !== null) out.set(declarator.id.name, argument);
+    }
+  }
+  return out;
+}
+
+/**
+ * Tools filed under their names, where the values are helper calls.
+ *
+ * Looser than `recordSites` on purpose: that rule has nothing but a shape to go
+ * on, while here a call to `tool` is vouching for the entry. One key is enough,
+ * and an entry beside it that we cannot read is reported rather than disqualifying
+ * the record, because dropping a whole tool set over one value would diff as every
+ * tool removed.
+ *
+ * Those entries still count. A value read from elsewhere keeps its name with its
+ * schema marked unread, and a spread means the tool set may be larger than this,
+ * so it arrives as a site with no name, which suppresses added and removed claims.
+ */
+function helperRecordSites(raw: AnyNode, module: ParsedModule): DescriptorSite[] | null {
+  const node = unwrapTypeScript(raw);
+  if (node.type !== "ObjectExpression") return null;
+
+  const declared = moduleLevelHelpers(module);
+  const sites: DescriptorSite[] = [];
+  const strays: DescriptorSite[] = [];
+  for (const property of node.properties) {
+    if (property.type !== "Property") {
+      strays.push({ node: property, module, properties: new Map() });
+      continue;
+    }
+    const key = staticKey(property);
+    if (key === null) {
+      strays.push({ node: property, module, properties: new Map() });
+      continue;
+    }
+    const value = unwrapTypeScript(property.value as AnyNode);
+    const argument =
+      namelessHelperArgument(value, module) ??
+      (value.type === "Identifier" ? (declared.get(value.name) ?? null) : null) ??
+      (value.type === "CallExpression" && value.callee.type === "Identifier"
+        ? (moduleLevelToolFunctions(module).get(value.callee.name) ?? null)
+        : null);
+    if (argument !== null) sites.push({ node: argument, module, nameLiteral: key });
+    else strays.push({ node: value, module, nameLiteral: key, properties: new Map() });
+  }
+
+  if (sites.length === 0) return null;
+  // Only an identifier or a spread can be a tool defined somewhere else. A literal
+  // or a function beside the tools is some other field of an options object.
+  const kept = strays.filter((stray) => stray.nameLiteral === undefined || stray.node.type === "Identifier");
+  return [...sites, ...kept];
+}
+
+/**
+ * Is this schema literally `z.object({})`?
+ *
+ * Zod that reads to no parameters is normally a failed read, and is reported as
+ * one. An empty object written out is the opposite: the author has said, in the
+ * source, that this tool takes nothing.
+ */
+function isEmptyZodObject(raw: AnyNode, isNamespace: (name: string) => boolean): boolean {
+  const shape = zodShapeArgument(unwrapTypeScript(raw), isNamespace);
+  return shape !== null && shape.properties.length === 0;
+}
+
 /** Zod calls whose argument is a shape, not a value. */
 const ZOD_SHAPE_METHODS = new Set(["object", "strictObject", "looseObject", "interface"]);
 
@@ -576,6 +875,9 @@ function descriptorSites(modules: readonly ParsedModule[]): DescriptorSite[] {
   for (const module of modules) {
     const found: DescriptorSite[] = [];
     const claimed = new Set<AnyNode>();
+    // Named by their variable. Decided after the walk, since a record filing the
+    // same call under a key is the better source of the name and may come later.
+    const byVariable: DescriptorSite[] = [];
     const namespaces = namespacesFor(module);
     const isNamespace = (name: string): boolean => namespaces.has(name);
 
@@ -584,6 +886,19 @@ function descriptorSites(modules: readonly ParsedModule[]): DescriptorSite[] {
       // parent before its children, which is what makes claiming work at all.
       const shape = zodShapeArgument(node, isNamespace);
       if (shape !== null) claimed.add(shape);
+      const format = structuredOutputFormat(node);
+      if (format !== null) claimed.add(format);
+
+      const helpers = claimed.has(node) ? null : helperRecordSites(node, module);
+      if (helpers !== null) {
+        for (const site of helpers) claimed.add(site.node);
+        found.push(...helpers);
+        return;
+      }
+      if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && node.init) {
+        const argument = namelessHelperArgument(node.init as AnyNode, module);
+        if (argument !== null) byVariable.push({ node: argument, module, nameLiteral: node.id.name });
+      }
 
       const call = callSite(node, module);
       if (call !== null) {
@@ -607,6 +922,7 @@ function descriptorSites(modules: readonly ParsedModule[]): DescriptorSite[] {
         found.push(...record.filter((site) => !isFactory(site, params)));
       }
     });
+    found.push(...byVariable.filter((site) => !claimed.has(site.node)));
     // Class-declared tools, which are assembled rather than written as one
     // literal. Added after the walk because they are gathered from three places
     // and there is no single node to claim.
@@ -712,7 +1028,7 @@ function readZodDescriptor(
 
   // Zod that reads to nothing is a reading failure, not an empty contract. A
   // zero-parameter tool diffs as "every parameter removed".
-  if (result.params.length === 0) {
+  if (result.params.length === 0 && !isEmptyZodObject(node, context.isNamespace)) {
     notes.push({
       code: "descriptor_schema_unresolved",
       scope: "schema",
@@ -772,7 +1088,8 @@ function readDescriptor(site: DescriptorSite, graph: ModuleGraph): ReadDescripto
   }
 
   const schemaKey = SCHEMA_KEYS.find((key) => properties.has(key));
-  const schemaNode = site.schemaNode ?? (schemaKey === undefined ? undefined : properties.get(schemaKey));
+  const rawSchema = site.schemaNode ?? (schemaKey === undefined ? undefined : properties.get(schemaKey));
+  const schemaNode = rawSchema === undefined ? undefined : (unwrapTypeScript(rawSchema as AnyNode) as Expression);
 
   // Zod gets the first look, before the literal folder.
   //
@@ -834,7 +1151,7 @@ const ABSENCE_DETAIL: Record<SurfaceAbsenceReason, string> = {
   no_descriptors: "the entry file holds no tool descriptor",
   // Not reachable from a static reader. Present so the map stays exhaustive.
   server_unreachable: "the server could not be reached",
-  descriptors_unreadable: "the entry file holds tool descriptors whose names are built at runtime",
+  descriptors_unreadable: "the entry file declares tools this reader could not name, or hands off to code it could not follow",
 };
 
 export function extractFromModule(options: ModuleExtractOptions): SurfaceResult {
@@ -869,8 +1186,107 @@ export function extractFromModule(options: ModuleExtractOptions): SurfaceResult 
   const entryModule = graph.load(source, entry.path);
   if (entryModule === null) return absent("unparseable", [entry.path]);
 
-  const modules = graph.surfaceModules(entryModule);
-  const sites = descriptorSites(modules);
+  return readModules(graph.surfaceModules(entryModule), graph, { ecosystem, package: pkg, version, surface }, absent, true);
+}
+
+/**
+ * One file of a repository's own source, read the same way as a published package.
+ *
+ * Only that file. Following its imports would count a shared helper's tools once
+ * per file that imports it, and each file gets its own turn anyway. A schema
+ * imported from another file is still resolved, which is a lookup and not a walk.
+ */
+export function extractFromSourceFile(options: {
+  package: string;
+  version: string;
+  source: PackageSource;
+  path: string;
+  surface?: Surface;
+}): SurfaceResult {
+  const { package: pkg, version, source, path, surface = "host-pack" } = options;
+  const ecosystem: Ecosystem = "npm";
+  const absent = (reason: SurfaceAbsenceReason, checked: string[]): SurfaceResult => ({
+    present: false,
+    absence: { ecosystem, package: pkg, version, surface, reason, detail: ABSENCE_DETAIL[reason], checked },
+  });
+
+  const graph = new ModuleGraph({});
+  const module = graph.load(source, path);
+  if (module === null) return absent("unparseable", [path]);
+  return readModules([module], graph, { ecosystem, package: pkg, version, surface }, absent, false);
+}
+
+/**
+ * How far to follow hand-offs. The same kind of limit `surfaceModules` has.
+ *
+ * Reaching the end of it is not a gap, for the same reason it is not one there: a
+ * door is the code near it. Followed without limit, `next` is thousands of files,
+ * and every Next.js app in the world would read as unreadable on account of a file
+ * nobody's import reaches on purpose. The module cap is the one that is a gap,
+ * because it stops the walk at some arbitrary place inside what we meant to read.
+ */
+const MAX_HANDOFF_HOPS = 3;
+const MAX_HANDOFF_MODULES = 1500;
+
+/** Every module reachable from here, through `import()` and `require` as well. */
+function reachedThroughHandoffs(
+  start: readonly ParsedModule[],
+  graph: ModuleGraph,
+): { modules: ParsedModule[]; unfollowed: string[] } {
+  const seen = new Set<ParsedModule>(start);
+  const unfollowed: string[] = [];
+  let frontier = [...start];
+  for (let hop = 0; hop < MAX_HANDOFF_HOPS && frontier.length > 0; hop += 1) {
+    const next: ParsedModule[] = [];
+    for (const module of frontier) {
+      const targets = graph.deferredTargets(module);
+      const names = graph.deferredModules(module);
+      if (targets.includes(null)) {
+        unfollowed.push(`${names[0]?.at ?? module.path} hands off to a file that could not be parsed`);
+      }
+      for (const target of targets) {
+        if (target === null) continue;
+        for (const reached of graph.surfaceModules(target)) {
+          if (seen.has(reached)) continue;
+          if (seen.size >= MAX_HANDOFF_MODULES) {
+            unfollowed.push(`stopped after ${MAX_HANDOFF_MODULES} files, inside what this entry point hands off to`);
+            return { modules: [...seen], unfollowed };
+          }
+          seen.add(reached);
+          next.push(reached);
+        }
+      }
+    }
+    frontier = next;
+  }
+  return { modules: [...seen], unfollowed };
+}
+
+function readModules(
+  modules: ParsedModule[],
+  graph: ModuleGraph,
+  identity: { ecosystem: Ecosystem; package: string; version: string; surface: Surface },
+  absent: (reason: SurfaceAbsenceReason, checked: string[]) => SurfaceResult,
+  followsDeferred: boolean,
+): SurfaceResult {
+  const { ecosystem, package: pkg, version, surface } = identity;
+  let sites = descriptorSites(modules);
+
+  // Nothing here, so look where this code hands off. Only then, which keeps every
+  // surface that already reads as it did.
+  //
+  // This used to stop at the first hop and call the surface unreadable, on the
+  // reasoning that which branch runs is only known at run time. That is true, and
+  // it is no reason not to read the files, which are sitting right there. It also
+  // caught every CommonJS package, since `require("./utils")` looks the same: `react`,
+  // `dotenv` and 31 others in one repository were reported as not cleared.
+  let unfollowed: string[] = [];
+  if (sites.length === 0 && followsDeferred) {
+    const reached = reachedThroughHandoffs(modules, graph);
+    unfollowed = reached.unfollowed;
+    modules = reached.modules;
+    sites = descriptorSites(modules);
+  }
 
   const notes: ExtractionNote[] = [];
   const byName = new Map<string, Tool>();
@@ -902,7 +1318,11 @@ export function extractFromModule(options: ModuleExtractOptions): SurfaceResult 
     // Finding descriptors and failing to name them is not the same as finding
     // none. The first is our blind spot and must not be reported as the
     // package having no surface here.
-    if (sites.length > 0) {
+    //
+    // Not for a repository's own source. `{ name, description, parameters }` built
+    // from variables is what a UI holding tool data looks like, and there is no
+    // published contract to be blind to. A helper import, below, still counts.
+    if (sites.length > 0 && followsDeferred) {
       return absent("descriptors_unreadable", sites.map(evidenceAt));
     }
 
@@ -922,24 +1342,14 @@ export function extractFromModule(options: ModuleExtractOptions): SurfaceResult 
       return absent("descriptors_unreadable", [helper]);
     }
 
-    // Nor is it the same in a file that immediately hands off to another file
-    // in the same package, by a hop nothing static can follow.
+    // Nor is it the same when we could not finish following where the code goes.
     //
-    // `@modelcontextprotocol/server-everything` is the case that proves this
-    // one. Its entry point is a 36-line dispatcher whose entire body is
-    // `switch (argv[2]) { case "stdio": await import("./stdio.js") ... }`.
-    // There is not one static import in it, so there were no descriptor sites
-    // and no registration helper, and two versions of a server with a dozen
-    // tools compared as `clean` — a false all-clear, which is the single worst
-    // output this product can produce. Found by reading the same package live
-    // and getting ten tools back.
-    const deferred = modules.flatMap((m) => graph.deferredModules(m));
-    if (deferred.length > 0) {
-      return absent(
-        "descriptors_unreadable",
-        deferred.slice(0, 6).map((d) => `${d.at} defers to \`${d.specifier}\` at run time`),
-      );
-    }
+    // `@modelcontextprotocol/server-everything` is the case that proves why this
+    // matters. Its entry point is a 36-line dispatcher whose entire body is
+    // `switch (argv[2]) { case "stdio": await import("./stdio.js") ... }`. Stopping
+    // there, two versions of a server with a dozen tools compared as `clean` — a
+    // false all-clear, which is the single worst output this product can produce.
+    if (unfollowed.length > 0) return absent("descriptors_unreadable", unfollowed.slice(0, 6));
 
     return absent("no_descriptors", modules.map((m) => m.path));
   }

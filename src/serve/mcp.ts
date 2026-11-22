@@ -22,6 +22,10 @@ import { planRemedy } from "../remedy/plan.js";
 import { fsRepoSource } from "../blast/repo.js";
 import { auditForAgent, auditProject, contractDependencies } from "../audit.js";
 import type { Judge } from "../prose/judge.js";
+import { judgeFromEnv } from "../prose/judges.js";
+import { callerFromEnv } from "../behaviour/callers.js";
+import { behaviourCacheFromEnv } from "../behaviour/run.js";
+import { loadDotEnv } from "../env.js";
 
 export { contractDependencies };
 
@@ -69,6 +73,10 @@ function json(value: unknown): { content: Array<{ type: "text"; text: string }> 
 }
 
 export type ServerOptions = {
+  /**
+   * A fixed judge, or null for none. Left unset, every audit reads the project's
+   * `.env` again and takes whatever key is there now.
+   */
   judge?: Judge | null;
   version?: string;
 };
@@ -117,7 +125,7 @@ function renderForModel(report: Report): string {
 }
 
 export function createServer(options: ServerOptions = {}): McpServer {
-  const judge = options.judge ?? null;
+  const judge = options.judge !== undefined ? options.judge : judgeFromEnv();
   const server = new McpServer({ name: "stantal", version: options.version ?? "0.0.0" });
 
   server.registerTool(
@@ -133,6 +141,9 @@ export function createServer(options: ServerOptions = {}): McpServer {
         "list_contract_dependencies and check_upgrade separately — the other tools exist for " +
         "following up on one package once this has named it. Fetches published tarballs from " +
         "the registry; no package is ever executed and nothing is written. " +
+        "Runs every layer, including the two that call a model with the user's own key: the " +
+        "judge, and Layer 2, which puts the contract in front of a real model on both sides of " +
+        "each upgrade. Read `ai_layers` in the result and tell the user whether those ran. " +
         "Pass `directory` only when the project root is not the current working directory. " +
         "Pass `skip_reach` only to skip reading this project's own source, which is the slow " +
         "part on a large repository and the only part that reads code you have not published.",
@@ -152,14 +163,30 @@ export function createServer(options: ServerOptions = {}): McpServer {
               "touches. Defaults to false, which scans them. Skipping is faster on a large " +
               "repository, but the result can then no longer say whether anything reaches you.",
           ),
+        behaviour: z
+          .boolean()
+          .optional()
+          .describe(
+            "Layer 2. Defaults to true, so the audit runs in full. Set false only when the user " +
+              "has said not to spend model calls. With no model key it is skipped either way, " +
+              "and `ai_layers` says so.",
+          ),
       },
     },
-    async ({ directory, skip_reach }) => {
+    async ({ directory, skip_reach, behaviour }) => {
       const root = directory ?? process.cwd();
+      // Read again on every call. A key added to `.env` after the agent started
+      // would otherwise wait for a restart nobody knows they need.
+      if (options.judge === undefined) loadDotEnv(root);
+      const auditJudge = options.judge !== undefined ? options.judge : judgeFromEnv();
+      const wanted = behaviour !== false;
+      const caller = wanted ? callerFromEnv() : null;
       const result = await auditProject({
         directory: root,
         registry: pacoteRegistry(),
-        judge,
+        judge: auditJudge,
+        behaviourRequested: wanted,
+        ...(caller === null ? {} : { behaviour: { caller, cache: behaviourCacheFromEnv() } }),
         ...(skip_reach === true ? {} : { repo: fsRepoSource(root) }),
       });
 

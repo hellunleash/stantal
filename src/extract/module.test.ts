@@ -378,16 +378,15 @@ describe("what is a declaration, and what only looks like one", () => {
   });
 
   test("a file that imports a tool helper and yields nothing is a gap, not an empty surface", () => {
-    // The shape here declares tools as a record keyed by tool name, which is
-    // not descriptor-shaped at all — so there are no candidates to decline and
-    // nothing to notice. The import is the package saying, in its own source,
-    // that this file is about declaring tools. Without this, a server with a
-    // dozen tools reports as shipping none.
+    // A helper handed a value we cannot see into, and nothing to name it by, so
+    // there are no candidates to decline and nothing to notice. The import is the
+    // package saying, in its own source, that this file is about declaring tools.
+    // Without this, a server with a dozen tools reports as shipping none.
     const result = extract({
       "dist/pack.js": `
         import { tool as makeTool } from "@example/mcp-utils";
         export function tools({ client }) {
-          return { search_docs: makeTool({ description: async () => await client.schema() }) };
+          return [makeTool(client.config())];
         }
       `,
     });
@@ -397,6 +396,274 @@ describe("what is a declaration, and what only looks like one", () => {
     expect(result.absence.reason).toBe("descriptors_unreadable");
     expect(isEvidencedAbsence(result.absence.reason)).toBe(false);
     expect(result.absence.checked[0]).toContain("imports `tool`");
+  });
+});
+
+describe("following a hand-off", () => {
+  test("reads the tools behind a dispatcher, which is the case that made this a gap", () => {
+    const result = extract({
+      "dist/pack.js": `
+        switch (process.argv[2]) {
+          case "stdio": await import("./stdio.js"); break;
+        }
+      `,
+      "dist/stdio.js": `export const tools = [{ name: "echo", description: "Echo.", inputSchema: { type: "object" } }];`,
+    });
+    expect(result.present).toBe(true);
+    if (!result.present) return;
+    expect(result.contract.tools.map((t) => t.name)).toEqual(["echo"]);
+  });
+
+  test("CommonJS code with no tools anywhere is an evidenced absence", () => {
+    const result = extract({
+      "dist/pack.js": `const utils = require("./utils"); const meta = require("../package.json"); module.exports = utils;`,
+      "dist/utils.js": `module.exports = { add: (a, b) => a + b };`,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("no_descriptors");
+  });
+
+  test("a hand-off we could not parse stays a gap", () => {
+    const result = extract({
+      "dist/pack.js": `await import("./broken.js");`,
+      "dist/broken.js": `this is not javascript (`,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("descriptors_unreadable");
+    expect(isEvidencedAbsence(result.absence.reason)).toBe(false);
+  });
+});
+
+describe("rendering a contract somebody else declared", () => {
+  test("a loop over the tools a function was given declares nothing", () => {
+    // Every AI SDK provider has this. The shape is from @ai-sdk/mistral's dist/index.js.
+    const result = extract({
+      "dist/pack.js": `
+        export function prepareTools({ tools }) {
+          const out = [];
+          for (const tool of tools) {
+            out.push({ name: tool.name, description: tool.description, parameters: tool.inputSchema });
+          }
+          return out;
+        }
+      `,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("no_descriptors");
+  });
+
+  test("so does a loop over the entries of what it was given", () => {
+    // The shape is from the `ai` package's dist/index.js.
+    const result = extract({
+      "dist/pack.js": `
+        export async function prepare({ tools }) {
+          const out = [];
+          for (const [name, tool] of Object.entries(tools)) {
+            out.push({ type: "function", name, inputSchema: await tool.inputSchema });
+          }
+          return out;
+        }
+      `,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("no_descriptors");
+  });
+
+  test("a loop over its own data may be building real tools, and stays a gap", () => {
+    const result = extract({
+      "dist/pack.js": `
+        const OPERATIONS = readSpec();
+        export const tools = [];
+        for (const op of OPERATIONS) {
+          tools.push({ name: op.id, description: op.summary, inputSchema: op.schema });
+        }
+      `,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("descriptors_unreadable");
+  });
+});
+
+describe("what is not a tool", () => {
+  // Each shape is copied from where it was misread: better-auth's
+  // oidc-provider/index.mjs, tsx's dist/cli.mjs, and lmnr's function-signatures.ts.
+  test("an OpenAPI parameter is an endpoint's documentation", () => {
+    const result = extract({
+      "dist/pack.js": `
+        export const endSession = { metadata: { openapi: { parameters: [
+          { name: "id_token_hint", in: "query", description: "A hint.", required: false, schema: { type: "string" } },
+          { name: "state", in: "query", description: "Opaque value.", required: false, schema: { type: "string" } },
+        ] } } };
+      `,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("no_descriptors");
+  });
+
+  test("a CLI command's positional arguments are a usage line", () => {
+    const result = extract({
+      "dist/pack.js": `
+        const cli = (config, handler) => handler;
+        export const watch = cli({ name: "watch", parameters: ["<script path>"], flags: {}, help: {} }, () => {});
+      `,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("no_descriptors");
+  });
+
+  test("a database table's name and schema are not a tool", () => {
+    // drizzle-orm's pg-core/utils.js returns this, on 147 entry points.
+    const result = extract({
+      "dist/pack.js": `export const config = (name, schema) => { const columns = []; return { columns, name, schema }; };`,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("no_descriptors");
+  });
+
+  test("the structured-output format is not a tool", () => {
+    // Every AI SDK provider sends this. The shape is from @ai-sdk/mistral.
+    const result = extract({
+      "dist/pack.js": `
+        export const body = (responseFormat) => ({
+          response_format: { type: "json_schema", json_schema: {
+            schema: responseFormat.schema,
+            name: responseFormat.name ?? "response",
+            description: responseFormat.description,
+          } },
+        });
+      `,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("no_descriptors");
+  });
+
+  test("nor is that format when the type sits beside the name", () => {
+    // The Responses API form, from @ai-sdk/openai.
+    const result = extract({
+      "dist/pack.js": `
+        export const body = (responseFormat) => ({
+          text: { format: {
+            type: "json_schema",
+            name: responseFormat.name ?? "response",
+            description: responseFormat.description,
+            schema: responseFormat.schema,
+          } },
+        });
+      `,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("no_descriptors");
+  });
+
+  test("a function signature for an editor's autocomplete is reference data", () => {
+    const result = extract({
+      "dist/pack.js": `
+        export const signatures = {
+          arrayMap: {
+            name: "arrayMap",
+            parameters: [{ name: "func", type: "lambda", description: "Lambda to apply." }],
+            returnType: "Array(T)",
+            description: "Applies a lambda to each element.",
+          },
+        };
+      `,
+    });
+    expect(result.present).toBe(false);
+    if (result.present) return;
+    expect(result.absence.reason).toBe("no_descriptors");
+  });
+});
+
+describe("tools declared by a helper with no name", () => {
+  const CONTRACT = `import { tool } from "ai";
+    import { z } from "zod";`;
+
+  function names(files: Record<string, string>) {
+    const result = extract(files);
+    expect(result.present).toBe(true);
+    return result.present ? result.contract.tools : [];
+  }
+
+  test("takes the name from the record key", () => {
+    const tools = names({
+      "dist/pack.js": `${CONTRACT}
+        export const makeTools = (vfs) => ({
+          readFile: tool({ description: "Read a file.", inputSchema: z.object({ path: z.string() }) }),
+          validate: tool({ description: "Check it.", inputSchema: z.object({}) }),
+        });`,
+    });
+    expect(tools.map((t) => t.name)).toEqual(["readFile", "validate"]);
+    expect(tools[0]?.params.map((p) => p.name)).toEqual(["path"]);
+  });
+
+  test("one entry is enough, since the call is vouching for it", () => {
+    const tools = names({
+      "dist/pack.js": `${CONTRACT}
+        export const tools = { search: tool({ description: "Search.", parameters: z.object({ q: z.string() }) }) };`,
+    });
+    expect(tools.map((t) => t.name)).toEqual(["search"]);
+  });
+
+  test("follows an alias, and prefers the record key to the variable", () => {
+    const tools = names({
+      "dist/pack.js": `import { tool as make } from "ai";
+        import { z } from "zod";
+        const readImpl = make({ description: "Read.", inputSchema: z.object({ path: z.string() }) });
+        export const tools = { read: readImpl };`,
+    });
+    expect(tools.map((t) => t.name)).toEqual(["read"]);
+  });
+
+  test("sees through a function that returns the tool", () => {
+    // The shape of @supermemory/tools' dist/ai-sdk.js, minified as it ships.
+    const tools = names({
+      "dist/pack.js": `import { tool as d } from "ai";
+        import { z as f } from "zod";
+        const m = (e, o) => { let c = connect(e, o); return d({ description: "Search.", inputSchema: f.object({ q: f.string() }) }); };
+        function h(e) { return d({ description: "Add.", inputSchema: f.object({ memory: f.string(), tags: f.array(f.string()), limit: f.number() }) }); }
+        export function tools(e, t) { return { searchMemories: m(e, t), addMemory: h(e) }; }`,
+    });
+    expect(tools.map((t) => t.name)).toEqual(["addMemory", "searchMemories"]);
+    expect(tools.find((t) => t.name === "addMemory")?.params.map((p) => p.name)).toEqual(["memory", "tags", "limit"]);
+  });
+
+  test("names a tool held in a variable when nothing files it", () => {
+    const tools = names({
+      "dist/pack.js": `${CONTRACT}
+        export const search = tool({ description: "Search.", inputSchema: z.object({ q: z.string() }) });`,
+    });
+    expect(tools.map((t) => t.name)).toEqual(["search"]);
+  });
+
+  test("a spread beside the tools means the set may be larger, and says so", () => {
+    const result = extract({
+      "dist/pack.js": `${CONTRACT}
+        import { more } from "./more.js";
+        export const tools = { ...more, search: tool({ description: "Search.", inputSchema: z.object({ q: z.string() }) }) };`,
+    });
+    expect(result.present).toBe(true);
+    if (!result.present) return;
+    expect(result.notes.some((n) => n.code === "descriptor_name_unresolved")).toBe(true);
+  });
+
+  test("an empty z.object is a tool that takes nothing, with no gap to report", () => {
+    const result = extract({
+      "dist/pack.js": `${CONTRACT}
+        export const tools = { ping: tool({ description: "Ping.", inputSchema: z.object({}) }) };`,
+    });
+    expect(result.present).toBe(true);
+    if (!result.present) return;
+    expect(result.notes).toEqual([]);
   });
 });
 

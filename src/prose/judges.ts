@@ -266,10 +266,20 @@ function wireFor(config: JudgeConfig, prompt: string): Wire {
           contents: [{ role: "user", parts: [{ text: prompt }] }],
           generationConfig: { responseMimeType: "application/json" },
         },
-        read: (payload) => textFrom(payload, ["candidates", 0, "content", "parts", 0, "text"]),
+        // Every part, not the first. A reply can lead with a part holding only a
+        // thought signature, and reading `parts[0]` alone turned that into no text.
+        read: (payload) => {
+          const parts = (payload as { candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }> })
+            .candidates?.[0]?.content?.parts;
+          if (!Array.isArray(parts)) return "";
+          return parts.map((part) => (typeof part.text === "string" ? part.text : "")).join("");
+        },
       };
   }
 }
+
+/** How much of a reply to quote when it held no answers. Enough to recognise it. */
+const UNREADABLE_REPLY_PREVIEW = 200;
 
 /** Which transport a config will actually use, resolved once per run. */
 export async function resolveTransport(config: JudgeConfig): Promise<"http" | "sdk"> {
@@ -314,30 +324,46 @@ export function createJudge(config: JudgeConfig): Judge {
       }
 
       const wire = wireFor(config, prompt);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-      try {
-        const response = await fetch(wire.url, {
-          method: "POST",
-          headers: wire.headers,
-          body: JSON.stringify(wire.body),
-          signal: controller.signal,
-        });
+      // A reply with no usable answer gets one more try, and then it is an error.
+      //
+      // It used to return an empty list, which reads exactly like a run with no
+      // judge: every finding stays `unconfirmed` and nothing says a model was asked
+      // and failed. The anchoring `vendo_make.app` finding sat there through a live
+      // run, on a judge that answers the same question correctly when asked again.
+      for (let attempt = 1; ; attempt += 1) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-        if (!response.ok) {
-          const detail = await response.text().catch(() => "");
-          throw new JudgeError(
-            `${config.provider} returned ${response.status}: ${detail.slice(0, 300)}`,
-          );
+        try {
+          const response = await fetch(wire.url, {
+            method: "POST",
+            headers: wire.headers,
+            body: JSON.stringify(wire.body),
+            signal: controller.signal,
+          });
+
+          if (!response.ok) {
+            const detail = await response.text().catch(() => "");
+            throw new JudgeError(
+              `${config.provider} returned ${response.status}: ${detail.slice(0, 300)}`,
+            );
+          }
+
+          const text = wire.read(await response.json());
+          const answers = parseAnswers(text);
+          if (answers.length > 0) return answers;
+          if (attempt >= 2) {
+            throw new JudgeError(
+              `${config.provider} replied with no usable answer: ${text.slice(0, UNREADABLE_REPLY_PREVIEW) || "(empty)"}`,
+            );
+          }
+        } catch (error) {
+          if (error instanceof JudgeError) throw error;
+          throw new JudgeError(`${config.provider} judge call failed`, error);
+        } finally {
+          clearTimeout(timer);
         }
-
-        return parseAnswers(wire.read(await response.json()));
-      } catch (error) {
-        if (error instanceof JudgeError) throw error;
-        throw new JudgeError(`${config.provider} judge call failed`, error);
-      } finally {
-        clearTimeout(timer);
       }
     },
   };

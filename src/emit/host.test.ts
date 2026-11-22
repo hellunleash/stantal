@@ -1,8 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { hostReadiness, readinessNotes } from "./host.js";
+import { afterEach, beforeEach, describe, expect, it, test } from "vitest";
+import { hostReadiness, installCommand, readinessNotes } from "./host.js";
 
 let dir: string;
 
@@ -116,5 +116,33 @@ describe("what the user is told", () => {
     installed("stantal");
     manifest({ name: "app", scripts: { test: "vitest run" } });
     expect(readinessNotes(hostReadiness(dir), dir).join("\n")).toContain("npm test");
+  });
+});
+
+describe("what a project already tests with", () => {
+  function project(files: Record<string, string>): string {
+    const dir = mkdtempSync(join(tmpdir(), "stantal-runner-"));
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+    return dir;
+  }
+
+  it("names Node's own runner, which leaves nothing to find in node_modules", () => {
+    const dir = project({ "package.json": JSON.stringify({ scripts: { test: "tsx --test tests/**/*.test.ts" } }) });
+    const readiness = hostReadiness(dir);
+    expect(readiness.hasRunner).toBe(false);
+    expect(readiness.otherRunner).toBe("tsx --test tests/**/*.test.ts");
+    expect(readinessNotes(readiness, dir).join(" ")).not.toContain("Nothing in this project runs tests");
+  });
+
+  it("does not mistake a flag on another command for a runner", () => {
+    const dir = project({ "package.json": JSON.stringify({ scripts: { build: "tsc --noEmit", lint: "eslint --test-only" } }) });
+    expect(hostReadiness(dir).otherRunner).toBeNull();
+  });
+
+  it("uses the package manager the lockfile names", () => {
+    expect(installCommand(project({ "pnpm-lock.yaml": "" }), ["vitest"])).toBe("pnpm add -D vitest");
+    expect(installCommand(project({ "yarn.lock": "" }), ["vitest"])).toBe("yarn add -D vitest");
+    expect(installCommand(project({ "bun.lock": "" }), ["vitest"])).toBe("bun add -d vitest");
+    expect(installCommand(project({}), ["vitest"])).toBe("npm install -D vitest");
   });
 });

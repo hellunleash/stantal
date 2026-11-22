@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { AGENTS, serverEntry, type AgentTarget } from "./agents.js";
 import { packageDirectory } from "../testkit.js";
 
@@ -55,10 +55,13 @@ function onPath(binary: string): boolean {
  */
 export function detectAgents(directory: string): DetectedAgent[] {
   const found: DetectedAgent[] = [];
+  const here = resolve(directory);
+  const looked = nearestMarkedDirectory(here);
   for (const agent of AGENTS) {
-    const marker = agent.markers.find((m) => existsSync(join(directory, m)));
+    const marker = agent.markers.find((m) => existsSync(join(looked, m)) && countsFrom(looked, here, m));
     if (marker !== undefined) {
-      found.push({ agent, because: `this project already has ${marker}`, strength: "marker" });
+      const where = looked === here ? marker : `${marker} at the root of this repository`;
+      found.push({ agent, because: `this project already has ${where}`, strength: "marker" });
       continue;
     }
     const binary = agent.binaries.find((b) => onPath(b));
@@ -71,6 +74,66 @@ export function detectAgents(directory: string): DetectedAgent[] {
   // a reason to write a .cursor directory into a project that never had one.
   const marked = found.filter((f) => f.strength === "marker");
   return marked.length > 0 ? marked : found;
+}
+
+/** The root of the git repository holding this directory, or null outside one. */
+export function repositoryRoot(directory: string): string | null {
+  const run = spawnSync("git", ["-C", directory, "rev-parse", "--show-toplevel"], { encoding: "utf8", windowsHide: true });
+  if (run.error !== undefined || run.status !== 0) return null;
+  const root = (run.stdout ?? "").trim();
+  return root.length === 0 ? null : resolve(root);
+}
+
+/**
+ * A `.vscode` folder in a parent says somebody opens that repository in an editor,
+ * which is most repositories. Only in the directory itself does it mean this
+ * project wants a server there. The other markers name an agent wherever they are.
+ */
+function countsFrom(looked: string, here: string, marker: string): boolean {
+  return looked === here || marker !== ".vscode";
+}
+
+/**
+ * The nearest directory, up to the repository root, that says which agent is used.
+ *
+ * A monorepo keeps `CLAUDE.md` and `.claude` at the top and its dependencies in a
+ * package below. Looking only in the package made a repository that says plainly
+ * which agent it uses read as saying nothing. Nearest wins, so a marker in the
+ * package is never joined by a different agent's marker further up.
+ */
+function nearestMarkedDirectory(here: string): string {
+  const root = repositoryRoot(here);
+  if (root === null) return here;
+  const chain = [here];
+  let current = here;
+  while (current !== root && dirname(current) !== current) {
+    current = dirname(current);
+    chain.push(current);
+  }
+  if (current !== root) return here;
+  const marks = (dir: string): boolean =>
+    AGENTS.some((agent) => agent.markers.some((m) => existsSync(join(dir, m)) && countsFrom(dir, here, m)));
+  return chain.find(marks) ?? here;
+}
+
+/**
+ * Things about this install that will quietly stop it working.
+ *
+ * Both were found on one real monorepo, and neither shows up as an error anywhere.
+ */
+export function installWarnings(directory: string, ignoresBriefing: boolean, configFile: string): string[] {
+  const out: string[] = [];
+  const start = resolve(directory);
+  const root = repositoryRoot(start);
+  if (root !== null && root !== start) {
+    out.push(
+      `${configFile} is in ${relative(root, start).split(sep).join("/")}/, not the repository root. Your agent only loads it from the folder it opens, so open that folder in your agent.`,
+    );
+  }
+  if (ignoresBriefing) {
+    out.push("git ignores AGENTS.md here, so it will not reach anyone else, and whatever generates it may overwrite this block.");
+  }
+  return out;
 }
 
 export type InstallResult = {
@@ -109,11 +172,13 @@ function localEntry(directory: string): string | null {
       bin?: unknown;
     };
     const bin = manifest.bin;
-    const relative =
+    const bin_ =
       typeof bin === "string" ? bin : typeof bin === "object" && bin !== null ? (bin as Record<string, unknown>)["stantal"] : undefined;
-    if (typeof relative !== "string") return null;
-    const entry = join(dir, relative);
-    return existsSync(entry) ? entry : null;
+    if (typeof bin_ !== "string") return null;
+    const entry = join(dir, bin_);
+    if (!existsSync(entry)) return null;
+    // Relative to the config's own folder, because that file gets committed.
+    return relative(resolve(directory), resolve(entry)).split(sep).join("/");
   } catch {
     return null;
   }
@@ -160,7 +225,7 @@ export function install(options: InstallOptions): InstallResult {
 
   const preserved = Object.keys(servers).filter((k) => k !== name);
   const action: "added" | "updated" = name in servers ? "updated" : "added";
-  servers[name] = serverEntry(version, localEntry(directory));
+  servers[name] = serverEntry(version, localEntry(directory), agent.id);
 
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, `${JSON.stringify({ ...config, [agent.key]: servers }, null, 2)}\n`, "utf8");
@@ -194,9 +259,12 @@ export function setupPrompt(): string {
     "",
     'Read the "Contract drift (stantal)" section of AGENTS.md and follow it.',
     "",
-    "It will have you make one call and then ask me a short set of questions about",
-    "what that call actually found. Ask them together, and skip any the result does",
-    "not support.",
+    "It will have you make one call that runs every layer, including the two that use",
+    "a model. Tell me whether those two ran. If they did not, ask me whether to add a",
+    "model key or skip them, and never ask me to paste a key into this chat.",
+    "",
+    "Then ask me a short set of questions about what that call actually found. Ask",
+    "them together, and skip any the result does not support.",
     "",
     "Do not upgrade anything, and do not change any code other than generated test files.",
   ].join("\n");

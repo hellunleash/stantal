@@ -74,7 +74,7 @@ describe("the briefing itself", () => {
     // fallback it would otherwise reach for is forbidden two lines above.
     expect(section).toContain("If `audit_project` is not available to you");
     expect(section).toContain("has not started yet");
-    expect(section).toContain("npx stantal --json");
+    expect(section).toContain("npx stantal --behaviour --json");
     expect(section).toContain("they will be missing too");
   });
 
@@ -192,5 +192,26 @@ describe("the automation section", () => {
     // A scheduled workflow spends Actions minutes and can open pull requests.
     // That is a larger thing to add unasked than a config file.
     expect(section).toContain("Ask before adding either one");
+  });
+});
+
+describe("the AI layers in the briefing", () => {
+  const section = agentsSection();
+
+  test("has the agent say whether they ran, before anything else", () => {
+    expect(section).toContain("First, say whether the AI layers ran");
+    expect(section.indexOf("First, say whether the AI layers ran")).toBeLessThan(section.indexOf("Then ask about what it actually found"));
+    expect(section).toContain("`no_key`");
+    expect(section).toContain("Do you want to add a key, or skip them?");
+  });
+
+  test("never has the agent take a key through the chat", () => {
+    expect(section).toContain("Never ask them to paste a key into the chat");
+    expect(section).toContain("never write a key into a file");
+  });
+
+  test("runs every layer by default", () => {
+    expect(section).toContain("Leave `behaviour` at its");
+    expect(section).toContain("--behaviour --json");
   });
 });
