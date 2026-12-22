@@ -268,6 +268,103 @@ describe("manifest", () => {
     expect(code).toBe(2);
     expect((JSON.parse(stdout) as { verdict: string }).verdict).toBe("unreadable");
   });
+
+  const HTTP = {
+    openapi: "3.1.0",
+    paths: {
+      "/checkout": {
+        post: {
+          operationId: "createCheckout",
+          responses: { 200: { content: { "application/json": { schema: { $ref: "#/components/schemas/Checkout" } } } } },
+        },
+      },
+      "/customers": { get: { operationId: "listCustomers" } },
+    },
+    components: {
+      schemas: { Checkout: { type: "object", properties: { url: { type: "string" } } } },
+    },
+  };
+
+  it("selects a workflow when a referenced response changes and skips unrelated workflows", async () => {
+    const after = structuredClone(HTTP);
+    after.components.schemas.Checkout.properties.url.type = "number";
+    const summary = write("summary.md", "");
+    const code = await main([
+      "manifest", write("before.json", HTTP), write("after.json", after), "--no-judge", "--repo", "none", "--json",
+      "--workflows", write("workflows.json", { workflows: [
+        { name: "Checkout", operations: ["createCheckout"], script: "test:checkout" },
+        { name: "Customers", operations: ["listCustomers"], script: "test:customers" },
+      ] }),
+      "--workflow-summary", summary,
+    ]);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout)).toMatchObject({
+      verdict: "clean",
+      workflows: [
+        { name: "Checkout", changed: ["createCheckout"], status: "selected" },
+        { name: "Customers", changed: [], status: "unchanged" },
+      ],
+    });
+    expect(readFileSync(summary, "utf8")).toContain("changed <code>createCheckout</code>");
+  });
+
+  it("runs the mapped npm script on a change and returns its result without masking the verdict", async () => {
+    write("package.json", { scripts: {
+      "test:checkout": 'node -e "process.exit(7)"',
+      "test:customers": 'node -e "process.exit(8)"',
+    } });
+    write("consumer.ts", 'await fetch("https://pay.example/checkout", { method: "POST" });\nawait client.checkout.create();\n');
+    const after = { ...HTTP, paths: { "/customers": HTTP.paths["/customers"] } };
+    const summary = write("summary.md", "");
+    const html = write("report.html", "");
+    const code = await main([
+      "manifest", write("before.json", HTTP), write("after.json", after), "--no-judge", "--repo", dir, "--json",
+      "--directory", dir, "--run-workflows",
+      "--workflows", write("workflows.json", { workflows: [
+        { name: "Checkout", operations: ["createCheckout"], script: "test:checkout" },
+        { name: "Customers", operations: ["listCustomers"], script: "test:customers" },
+      ] }),
+      "--before-source", "https://api.example/v1/openapi.json",
+      "--after-source", "https://api.example/v2/openapi.json",
+      "--repo-source", "https://github.com/example/consumer/blob/abcdef",
+      "--test-output", "https://github.com/example/consumer/actions/runs/42",
+      "--workflow-summary", summary, "--html", html,
+    ]);
+
+    expect(code).toBe(1);
+    expect(JSON.parse(stdout)).toMatchObject({
+      verdict: "structurally-breaking",
+      workflows: [
+        {
+          status: "failed", changed: ["createCheckout"], detail: "test exited 7",
+          evidence: [{ operation: "createCheckout", definitions: [
+            { url: "https://api.example/v1/openapi.json", location: "#/paths/~1checkout/post" },
+            { url: "https://api.example/v2/openapi.json", label: expect.stringContaining("createCheckout absent") },
+          ], references: [{ label: "consumer.ts:1", url: "https://github.com/example/consumer/blob/abcdef/consumer.ts#L1" }] }],
+          testOutput: { url: "https://github.com/example/consumer/actions/runs/42" },
+        },
+        { status: "unchanged" },
+      ],
+    });
+    for (const path of [summary, html]) {
+      const text = readFileSync(path, "utf8");
+      expect(text).toContain("#/paths/~1checkout/post");
+      expect(text).toContain("https://github.com/example/consumer/blob/abcdef/consumer.ts#L1");
+      expect(text).toContain("https://github.com/example/consumer/actions/runs/42");
+    }
+  });
+
+  it("reports a mapping to a missing operation as unverified", async () => {
+    const code = await main([
+      "manifest", write("before.json", HTTP), write("after.json", HTTP), "--no-judge", "--repo", "none", "--json",
+      "--workflows", write("workflows.json", { workflows: [
+        { name: "Checkout", operations: ["wrongOperationId"], script: "test:checkout" },
+      ] }),
+    ]);
+    expect(code).toBe(2);
+    expect(JSON.parse(stdout)).toMatchObject({ workflows: [{ missing: ["wrongOperationId"], status: "unverified" }] });
+  });
 });
 
 describe("warnIfGeminiBillsACard", () => {

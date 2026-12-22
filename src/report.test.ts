@@ -538,7 +538,7 @@ describe("an API change, met by the code that calls it", () => {
       repo,
     });
 
-  test("joins a new required parameter to an SDK call site", async () => {
+  test("retains an SDK resource match as reach evidence without counting it as a break", async () => {
     const report = await apiReport(
       memoryRepoSource({
         "package.json": JSON.stringify({ name: "shop" }),
@@ -547,11 +547,11 @@ describe("an API change, met by the code that calls it", () => {
     );
 
     expect(report.verdict).toBe("structurally-breaking");
-    const hit = report.breaks.find((b) => b.reach === "endpoint_reference");
+    const hit = report.blast?.reaches.find((b) => b.kind === "endpoint_reference");
     expect(hit?.evidence).toBe("src/billing.ts:1");
-    // Named as a resource match, because that is what it is: the consumer's
-    // code contains the resource, never the operationId.
+    expect(hit?.endpointMatch).toBe("resource");
     expect(hit?.detail).toContain("resource this operation belongs to");
+    expect(report.breaks).toEqual([]);
   });
 
   test("joins it to a raw HTTP call by the exact path", async () => {

@@ -89,7 +89,7 @@ export type ReachKind =
    * `PostAccountSessions`; no consumer contains that string. They write
    * `/v1/account_sessions`, or `stripe.accountSessions.create`.
    *
-   * **Two strengths under one kind, and the detail says which.** A match on the
+   * **Two strengths under one kind, recorded in `endpointMatch`.** A match on the
    * path is exact and identifies one operation. A match on a resource name says
    * the consumer uses that resource, so somebody who calls one charges endpoint
    * matches every charges endpoint. The second is weaker and still worth having:
@@ -129,6 +129,8 @@ export type ReachKind =
 
 export type Reach = {
   kind: ReachKind;
+  /** Distinguishes a literal endpoint from an SDK resource match. */
+  endpointMatch?: "exact" | "resource";
   /** What was reached: a package, a subpath, a tool, or `tool.param`. */
   target: string;
   /** `src/agent.ts:42`, or a manifest path. Every claim is checkable. */

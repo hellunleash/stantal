@@ -1,6 +1,8 @@
 import type { Report, SurfaceReport } from "../report.js";
 import type { ProseFinding } from "../prose/taxonomy.js";
 import type { StructuralChange } from "../diff/structural.js";
+import { citationHtml, codeCitation, definitionCitations, escapeHtml } from "./citations.js";
+import { renderWorkflowChecks } from "../workflows.js";
 
 /**
  * The verdict as a page someone can send to someone else.
@@ -20,18 +22,7 @@ import type { StructuralChange } from "../diff/structural.js";
  * package broke something, and the first honest question is "show me".
  */
 
-const ESCAPES: Record<string, string> = {
-  "&": "&amp;",
-  "<": "&lt;",
-  ">": "&gt;",
-  '"': "&quot;",
-  "'": "&#39;",
-};
-
-/** Escape text for HTML. Applied to every value that came out of a package. */
-export function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (c) => ESCAPES[c] ?? c);
-}
+export { escapeHtml } from "./citations.js";
 
 const VERDICT_WORDS: Record<string, string> = {
   clean: "Nothing a model would read differently",
@@ -50,7 +41,12 @@ function quote(text: string | null): string {
   return `<blockquote>${escapeHtml(text.trim())}</blockquote>`;
 }
 
-function findingRow(finding: ProseFinding): string {
+function findingSources(report: Report, surface: SurfaceReport, tool: string): string {
+  const links = definitionCitations(report, surface, tool).map(citationHtml);
+  return `<p class="where">${links.join(" · ")}</p>`;
+}
+
+function findingRow(finding: ProseFinding, sources: string): string {
   const evidence = finding.evidence;
   const parts = [
     `<div class="item">`,
@@ -66,11 +62,11 @@ function findingRow(finding: ProseFinding): string {
   // shown by default rather than folded behind anything.
   if (evidence.quote !== null) parts.push(quote(evidence.quote));
   if (evidence.location !== null) parts.push(`<p class="where">${escapeHtml(evidence.location)}</p>`);
-  parts.push(`</div>`);
+  parts.push(sources, `</div>`);
   return parts.join("");
 }
 
-function changeRow(change: StructuralChange): string {
+function changeRow(change: StructuralChange, sources: string, references: string): string {
   return [
     `<div class="item">`,
     `<div class="head">`,
@@ -79,11 +75,13 @@ function changeRow(change: StructuralChange): string {
     `<span class="target">${escapeHtml(change.target)}</span>`,
     `</div>`,
     change.note.length > 0 ? `<p>${escapeHtml(change.note)}</p>` : "",
+    sources,
+    references,
     `</div>`,
   ].join("");
 }
 
-function surfaceSection(surface: SurfaceReport): string {
+function surfaceSection(surface: SurfaceReport, report: Report): string {
   const changes = (surface.comparison.diff?.changes ?? []).filter((c) => c.breaking);
   const findings = surface.prose.findings;
   const behaviour = surface.behaviour?.findings ?? [];
@@ -101,8 +99,14 @@ function surfaceSection(surface: SurfaceReport): string {
   }
 
   const parts = [`<section><h2>${escapeHtml(surface.subpath)}</h2>`];
-  for (const change of changes) parts.push(changeRow(change));
-  for (const finding of findings) parts.push(findingRow(finding));
+  for (const change of changes) {
+    const references = report.breaks.filter((item) =>
+      item.subpath === surface.subpath && item.rule === change.rule && item.target === change.target,
+    ).map((item) => citationHtml(codeCitation(item.evidence, report.citations?.repository)));
+    parts.push(changeRow(change, findingSources(report, surface, change.tool),
+      references.length === 0 ? "" : `<p class="where">Code references · ${references.join(" · ")}</p>`));
+  }
+  for (const finding of findings) parts.push(findingRow(finding, findingSources(report, surface, finding.tool)));
   for (const finding of behaviour) {
     parts.push(
       `<div class="item"><div class="head">` +
@@ -110,7 +114,8 @@ function surfaceSection(surface: SurfaceReport): string {
         `<code>${escapeHtml(finding.rule)}</code>` +
         `<span class="target">${escapeHtml(finding.target)}</span>` +
         `<span class="conf">${escapeHtml(finding.basis)}</span>` +
-        `</div><p>${escapeHtml(finding.headline)}</p></div>`,
+        `</div><p>${escapeHtml(finding.headline)}</p>` +
+        findingSources(report, surface, finding.tool) + `</div>`,
     );
   }
 
@@ -185,12 +190,13 @@ export function renderHtml(options: HtmlOptions): string {
 
   const body: string[] = [
     `<main>`,
-    `<h1>${badge(report.verdict)}</h1>`,
+    `<h1>${escapeHtml(VERDICT_WORDS[report.verdict] ?? report.verdict)}</h1>`,
     `<p class="subject">${escapeHtml(subject)}</p>`,
     `<p class="headline">${escapeHtml(report.headline || (VERDICT_WORDS[report.verdict] ?? ""))}</p>`,
   ];
 
-  for (const surface of report.surfaces) body.push(surfaceSection(surface));
+  if (report.workflows !== undefined) body.push(renderWorkflowChecks(report.workflows, "html"));
+  for (const surface of report.surfaces) body.push(surfaceSection(surface, report));
 
   if (report.blast !== null) {
     const reaches = report.blast.reaches;
@@ -207,7 +213,7 @@ export function renderHtml(options: HtmlOptions): string {
       body.push(`<p class="quiet">Reaches your repository in ${reaches.length} place(s):</p><table>`);
       for (const reach of reaches) {
         body.push(
-          `<tr><td class="reach">${escapeHtml(reach.evidence ?? "")}</td>` +
+          `<tr><td class="reach">${citationHtml(codeCitation(reach.evidence ?? "", report.citations?.repository))}</td>` +
             `<td>${escapeHtml(reach.detail)}</td></tr>`,
         );
       }
@@ -225,7 +231,7 @@ export function renderHtml(options: HtmlOptions): string {
 
   body.push(
     `<footer>`,
-    `Generated by ${escapeHtml(generator)} on ${escapeHtml(report.generatedAt)}.<br>`,
+    `${badge(report.verdict)} · Generated by ${escapeHtml(generator)} on ${escapeHtml(report.generatedAt)}.<br>`,
     `Judge: ${escapeHtml(report.judge)} · Layer 2 caller: ${escapeHtml(report.caller)}.<br>`,
     `Contracts were read from the published files. Neither package was executed.`,
     `</footer>`,

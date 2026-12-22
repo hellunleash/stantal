@@ -143,6 +143,8 @@ export type AuditOptions = {
   directory: string;
   registry: Registry;
   judge?: Judge | null;
+  /** Distinguish an explicit opt-out from a missing key in the audit report. */
+  judgeDisabled?: boolean;
   /** Layer 3. The audit runs inside a repository by definition, so this is normally set. */
   repo?: RepoSource;
   /**
@@ -491,7 +493,9 @@ function aiLayers(options: AuditOptions, entries: readonly AuditEntry[]): AiLaye
   let judge: AiLayer;
   const judgeId = options.judge?.id ?? null;
   if (judgeId === null) {
-    judge = { status: "no_key", model: null, detail: noKey };
+    judge = options.judgeDisabled === true
+      ? { status: "not_requested", model: null, detail: "Judge was disabled with --no-judge" }
+      : { status: "no_key", model: null, detail: noKey };
   } else {
     const failed = surfaces.map((s) => s.prose.judgeError).find((e) => e !== undefined);
     const asked = surfaces.reduce((n, s) => n + (s.prose.asked ?? 0), 0);
@@ -560,8 +564,9 @@ function message(error: unknown): string {
 export function auditForAgent(result: AuditResult): Record<string, unknown> {
   return {
       verdict: auditVerdict(result),
-      // First, because the rest reads the same whether or not these ran. An agent
-      // is told to report this to the person before anything else.
+      verdict_scope: "dependency_upgrades",
+      authored_contracts_without_baseline: result.authored.filter((contract) => contract.baseline === null).length,
+      // These statuses describe the model calls the dependency audit made.
       ai_layers: {
         judge: result.ai.judge,
         behaviour: result.ai.behaviour,

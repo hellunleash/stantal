@@ -43,14 +43,18 @@ function deref(node: unknown, root: Json, seen = new Set<string>()): unknown {
   if (typeof ref !== "string" || !ref.startsWith("#/")) return node;
   if (seen.has(ref)) return node;
   seen.add(ref);
+  const target = localRef(ref, root);
+  return target === undefined ? node : deref(target, root, seen);
+}
 
+function localRef(ref: string, root: Json): unknown {
   let cursor: unknown = root;
   for (const segment of ref.slice(2).split("/")) {
     const key = segment.replace(/~1/g, "/").replace(/~0/g, "~");
-    if (!isObject(cursor)) return node;
+    if (!isObject(cursor) || !Object.hasOwn(cursor, key)) return undefined;
     cursor = cursor[key];
   }
-  return cursor === undefined ? node : deref(cursor, root, seen);
+  return cursor;
 }
 
 /**
@@ -190,36 +194,82 @@ function inputSchemaFor(operation: Json, shared: unknown, root: Json): Json {
   return { type: "object", properties, ...(required.length > 0 ? { required } : {}) };
 }
 
-/**
- * Read an OpenAPI document as a list of tool descriptors, or null when it is
- * not one.
- *
- * Null rather than an empty list for a document that is not a spec at all: the
- * caller falls through to its other shapes, and an empty list from here would
- * claim a spec that declares no operations.
- */
-export function openApiToolList(root: unknown): unknown[] | null {
-  if (!isObject(root)) return null;
-  const version = root["openapi"] ?? root["swagger"];
-  if (typeof version !== "string") return null;
-  const paths = root["paths"];
-  if (!isObject(paths)) return null;
+type Operation = { method: string; path: string; entry: Json; operation: Json };
 
-  const tools: unknown[] = [];
+export type OperationLocation = { method: string; path: string; pointer: string };
+
+function operationsIn(root: Json): Operation[] {
+  const version = root["openapi"] ?? root["swagger"];
+  if (typeof version !== "string") return [];
+  const paths = root["paths"];
+  if (!isObject(paths)) return [];
+
+  const operations: Operation[] = [];
   for (const [path, item] of Object.entries(paths)) {
     const entry = deref(item, root);
     if (!isObject(entry)) continue;
     for (const method of METHODS) {
       const operation = entry[method];
       if (!isObject(operation)) continue;
-      tools.push({
-        name: operationName(method, path, operation),
-        description: prose(operation),
-        inputSchema: inputSchemaFor(operation, entry["parameters"], root),
-        aliases: aliasesFor(method, path),
-      });
+      operations.push({ method, path, entry, operation });
     }
   }
 
-  return tools.length === 0 ? null : tools;
+  return operations;
+}
+
+/** Read an OpenAPI document as tool descriptors, or let the other readers try. */
+export function openApiToolList(root: unknown): unknown[] | null {
+  if (!isObject(root)) return null;
+  const operations = operationsIn(root);
+  if (operations.length === 0) return null;
+  return operations.map(({ method, path, entry, operation }) => ({
+    name: operationName(method, path, operation),
+    description: prose(operation),
+    inputSchema: inputSchemaFor(operation, entry["parameters"], root),
+    aliases: aliasesFor(method, path),
+  }));
+}
+
+export function openApiOperationLocations(root: unknown): Record<string, OperationLocation> {
+  if (!isObject(root)) return {};
+  return Object.fromEntries(operationsIn(root).map(({ method, path, operation }) => [
+    operationName(method, path, operation),
+    { method: method.toUpperCase(), path, pointer: `#/paths/${path.replaceAll("~", "~0").replaceAll("/", "~1")}/${method}` },
+  ]));
+}
+
+/** Workflow tests care about the full HTTP operation, including its response. */
+export function openApiWorkflowInputs(root: unknown, names: ReadonlySet<string>): Map<string, unknown> {
+  const inputs = new Map<string, unknown>();
+  if (!isObject(root)) return inputs;
+  for (const { method, path, entry, operation } of operationsIn(root)) {
+    const name = operationName(method, path, operation);
+    if (!names.has(name)) continue;
+    if (inputs.has(name)) throw new Error(`OpenAPI operation ${name} is defined more than once`);
+
+    const shape = {
+      method, path, operation,
+      parameters: entry["parameters"],
+      servers: operation["servers"] ?? entry["servers"] ?? root["servers"],
+      security: operation["security"] ?? root["security"],
+    };
+    const refs = new Map<string, unknown>();
+    const seen = new WeakSet<object>();
+    const pending: unknown[] = [shape];
+    while (pending.length > 0) {
+      const node = pending.pop();
+      if ((!isObject(node) && !Array.isArray(node)) || seen.has(node)) continue;
+      seen.add(node);
+      const ref = isObject(node) ? node["$ref"] : undefined;
+      if (typeof ref === "string" && ref.startsWith("#/") && !refs.has(ref)) {
+        const target = localRef(ref, root);
+        refs.set(ref, target);
+        pending.push(target);
+      }
+      for (const child of Object.values(node)) pending.push(child);
+    }
+    inputs.set(name, { shape, refs });
+  }
+  return inputs;
 }

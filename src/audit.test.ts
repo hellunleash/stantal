@@ -265,13 +265,21 @@ describe("contracts the repository writes itself", () => {
       "utf8",
     );
 
-    const result = await audit(root, registryOf({}, {}));
+    const result = await audit(root, registryOf({}, {}), {
+      judge: { id: "test:judge", ask: async () => { throw new Error("authored discovery should not ask the judge"); } },
+    });
     expect(result.entries).toEqual([]);
     expect(result.authored.map((c) => c.catalog)).toEqual([".agent/tools.json"]);
+    expect(result.ai.judge.status).toBe("nothing_to_do");
     // Null baseline is the useful half: the file is there and nothing records
     // what it said last time, so a regeneration changes it silently.
     expect(result.authored[0]?.baseline).toBeNull();
     expect(result.authored[0]?.tools).toBe(1);
+    expect(auditForAgent(result)).toMatchObject({
+      verdict: "nothing-to-check",
+      verdict_scope: "dependency_upgrades",
+      authored_contracts_without_baseline: 1,
+    });
   });
 
   test("a repo that writes none says so without a network call", async () => {

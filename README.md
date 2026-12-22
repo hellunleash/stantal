@@ -1,11 +1,9 @@
 <h1 align="center">Stantal</h1>
 
 <p align="center">
-  <b>Self-maintaining APIs for AI agents.</b><br/>
-  Contract testing for the packages and HTTP APIs your agent calls. When the
-  caller is a model, the docs <i>are</i> the contract, and a deleted sentence is
-  a breaking change with no version number.<br/>
-  Stantal finds it, proves it, and puts it back.
+  <b>Find which customer workflows an API release can break before you ship.</b><br/>
+  Stantal compares the released and candidate OpenAPI specs, runs the affected
+  integration tests, and links failures to the spec change and matching code.
 </p>
 
 <p align="center">
@@ -16,14 +14,70 @@
   <img alt="node" src="https://img.shields.io/badge/node-%3E%3D20-339933?style=flat-square&logo=nodedotjs&logoColor=white" />
 </p>
 
-<p align="center">
-  <img src=".github/assets/connect.svg" width="830"
-       alt="Terminal running npx stantal connect. It reports that Claude Code is connected and .mcp.json was left alone, that AGENTS.md was created, and that 2 dependencies hand a model a tool contract: @modelcontextprotocol/server-filesystem with 14 tools and tavily-mcp with 5. It ends with: no account, no key, no signup, everything above ran on this machine." />
-</p>
-
 ---
 
-## Start here
+## Check your API before release
+
+**Set up the check once. Your CI runs it on every release.**
+
+Give your CI the bundled OpenAPI spec from the last successful release and
+the candidate spec from the current build. The released spec can live in a
+repository or a private artifact store. The [GitHub Actions release template](templates/stantal-api-release.yml)
+uses the PR base branch as the baseline. In any CI runner with Node.js and npm,
+pass both specs to the CLI from your existing pre-deploy job.
+
+Install a pinned Stantal release and add `stantal-workflows.json` beside your
+test project's `package.json`. For each customer workflow, list the operations
+it uses and the npm script that verifies it against the candidate API or a
+contract fixture. An npm script can call your existing test runner.
+
+```json
+{
+  "workflows": [
+    {
+      "name": "Create a checkout session",
+      "operations": ["createCheckoutSession"],
+      "script": "test:checkout"
+    }
+  ]
+}
+```
+
+Use each OpenAPI `operationId` or the exact tool name from an MCP manifest.
+The test script can read the spec paths from `STANTAL_BEFORE_CONTRACT` and
+`STANTAL_AFTER_CONTRACT`. Run the check from CI after building the candidate
+and preparing the environment your tests use.
+
+```bash
+npm exec --no -- stantal manifest released.yaml candidate.yaml \
+  --workflows stantal-workflows.json --run-workflows --no-judge \
+  --html stantal-report.html
+```
+
+Exit `1` means a selected test failed. Exit `2` means the check could not be
+verified. Publish the HTML report as a CI artifact even when the check fails.
+It lists workflow results, the compared specs, operation JSON Pointers, and
+exact code references when the scan finds them. Use `--before-source`,
+`--after-source`, `--repo-source`, and `--test-output` to link to your own CI
+and artifacts. Omit `--run-workflows` to preview test selection. The check runs
+without a model key.
+
+**Example.** Against Supermemory's v5 contract fixture, its public Codex
+plugin's legacy mode failed memory recall, profile loading, and session
+capture. The hosted-default mode passed all four checks, including feedback.
+The fixture showed which requests failed during the migration. [v5 OpenAPI](https://api.supermemory.ai/v5/openapi) · [Plugin revision](https://github.com/supermemoryai/codex-supermemory/tree/6529e6b6800ee8ffe609d4598c0bb4c844aa5188)
+
+**Want the first check set up for your next release?** The $750 pilot covers
+one release pipeline and up to three workflows you pick. We'll check a real
+change against your examples and leave the tests and CI check in your repo.
+[Request a pilot](https://github.com/hellunleash/stantal/issues/new).
+
+**If you depend on another provider's API**, schedule the same check against
+its published spec and the snapshot you integrated against. The [upstream watch template](templates/stantal-api-watch.yml)
+keeps using that baseline until you update it, so an unresolved change stays
+visible.
+
+### Explore your repo locally
 
 **Paste this into Claude Code, Cursor or Codex:**
 
@@ -32,7 +86,7 @@
 > AGENTS.md it writes and follow it. Ask me before anything that writes.
 > It needs no account and no API key.
 
-That is the whole setup, and it is the only prompt. It works the same whether
+That sets up the local integration. It works the same whether
 this repo calls a contract, publishes one, or does both: `connect` reads your
 own build to find out, and writes the half that applies.
 
@@ -88,7 +142,7 @@ cold cache. The bare `npx stantal` audit above needs nothing installed.
 
 ---
 
-## What it is
+## Checking contracts used by AI tools
 
 Your agent calls a tool. Everything it knows about that tool is a name, a
 description and a list of parameters: plain text, shipped inside a package you
@@ -145,7 +199,7 @@ field, and it refuses unless it finds the text exactly once.
 
 ---
 
-## The five things you will actually use
+## Dependency checks and contract tools
 
 ### 1. Lock in what your packages do today
 
@@ -300,7 +354,7 @@ effects, just the call the model would have made.
 
 ---
 
-## In CI
+## Dependency checks in GitHub Actions
 
 ```yaml
 name: Contract check
@@ -372,9 +426,9 @@ someone is deciding.
 - Nothing leaves your machine unless you ask. There is no account and no
   telemetry.
 - It never runs a package it fetched. Contracts are parsed out of published
-  files, so nothing downloaded from a registry executes on your machine. The one
-  command that starts a process is `stantal live`, and only for the exact
-  command you typed: nothing here turns a package name into something to run.
+  files. `stantal live` starts the command you supply, and `--run-workflows`
+  invokes the local npm scripts named in your workflow map. Those scripts
+  control which test environments or services they contact.
 - The scan of your files never calls out. It reads the directory you are in,
   matches findings against it, and stops there, with no network and no upload.
   Turn it off entirely with `--repo none`.

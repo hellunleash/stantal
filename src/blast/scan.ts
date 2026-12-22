@@ -478,6 +478,7 @@ export function blastRadius(options: BlastOptions): BlastResult {
       for (const hit of aliasFiles.get(alias) ?? []) {
         reaches.push({
           kind: "endpoint_reference",
+          endpointMatch: exact ? "exact" : "resource",
           target: target.label,
           evidence: `${hit.path}:${hit.line}`,
           detail: exact

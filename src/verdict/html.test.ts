@@ -71,8 +71,9 @@ describe("the page is self-contained", () => {
     // home when opened is one they should distrust.
     const html = renderHtml({ report: report() });
     expect(html).not.toMatch(/<script/i);
-    expect(html).not.toMatch(/https?:\/\//);
+    expect(html).not.toMatch(/\bsrc=["']https?:\/\//);
     expect(html).not.toMatch(/<link\b/i);
+    expect(html).toContain('href="https://www.npmjs.com/package/%40example/tools/v/1.4.0"');
   });
 
   test("is a whole document", () => {

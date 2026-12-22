@@ -1,0 +1,48 @@
+# Copy into .github/workflows/. Set SPEC_URL and commit the spec you integrated against.
+# Install Stantal as a pinned dev dependency. Point your test scripts at a test environment.
+name: Stantal API watch
+
+on:
+  schedule:
+    - cron: "17 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stantal-api-watch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SPEC_URL: https://api.example.com/openapi.json
+  BASELINE_SPEC: stantal-openapi-baseline.yaml
+  WORKFLOW_MAP: stantal-workflows.json
+
+jobs:
+  verify:
+    name: Verify upstream API workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Check the provider's published spec and run affected tests
+        run: |
+          set -euo pipefail
+          current="$RUNNER_TEMP/stantal-upstream.yaml"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error \
+            --location --retry 2 --retry-max-time 90 --max-time 30 --output "$current" -- "$SPEC_URL"
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          baseline_url_path=$(node -p 'process.argv[1].split("/").map(encodeURIComponent).join("/")' "$BASELINE_SPEC")
+          npm exec --no -- stantal manifest "$BASELINE_SPEC" "$current" \
+            --workflows "$WORKFLOW_MAP" --run-workflows --no-judge \
+            --before-source "$repo_url/blob/$GITHUB_SHA/$baseline_url_path" --after-source "$SPEC_URL" \
+            --repo-source "$repo_url/blob/$GITHUB_SHA" --test-output "$repo_url/actions/runs/$GITHUB_RUN_ID" \
+            --workflow-summary "$GITHUB_STEP_SUMMARY"

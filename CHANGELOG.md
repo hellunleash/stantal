@@ -11,6 +11,36 @@ upgrade needs a full re-run.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+
+Stantal can run a release check for the customer workflows that depend on
+changed API operations. The check runs in your CI and can gate deployment.
+
+### Added
+
+- `stantal manifest --workflows <file> --run-workflows` maps OpenAPI operations
+  or MCP tool names to existing npm test scripts. It selects tests for changed
+  operations, including OpenAPI response changes, and reports which checks
+  passed, failed, were unchanged, or could not be verified. Omit
+  `--run-workflows` to preview the selection.
+- GitHub Actions templates for checking an API release and monitoring an
+  upstream API. The README shows how to run the same check in other CI systems.
+- Manifest reports cite the compared specs, operation JSON Pointers, exact code
+  references, and a test output link when supplied. CI can save HTML or JSON or
+  append a Markdown workflow summary.
+- Contract discovery reads more tools declared in JavaScript and TypeScript
+  source and in Python dictionary literals.
+
+### Fixed
+
+- API scans distinguish exact endpoint matches from resource-name mentions.
+  A resource-name mention alone no longer backs a confirmed break.
+- Dependency audits report whether the two AI layers ran and why they were
+  skipped or failed. They distinguish an explicitly disabled judge from a
+  missing model key and count authored contracts that lack a baseline.
+- The CLI resolves correctly through npm and pnpm bin links. Repository root
+  discovery also handles symlinked and Windows short-form paths.
+
 ## [0.8.0] - 2026-10-11
 
 The first half came out of a field report from a real install of 0.7.0 into a
@@ -846,7 +876,8 @@ These are properties of the tool, not features, and breaking one is a bug:
   `.omit()`, `.partial()` and `.extend()` produce a note carrying a path instead
   of a contract nobody can trust.
 
-[Unreleased]: https://github.com/hellunleash/stantal/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/hellunleash/stantal/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/hellunleash/stantal/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hellunleash/stantal/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hellunleash/stantal/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/hellunleash/stantal/compare/v0.5.0...v0.6.0

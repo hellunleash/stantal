@@ -18,6 +18,8 @@ import type { Judge } from "./prose/judge.js";
 import type { ProseFinding } from "./prose/taxonomy.js";
 import { installPackage } from "./registry/install.js";
 import type { Registry } from "./registry/npm.js";
+import { contractSource, type ManifestCitations } from "./verdict/citations.js";
+import type { WorkflowCheck } from "./workflows.js";
 
 /**
  * The verdict artifact.
@@ -132,6 +134,10 @@ export type Report = {
    *    quoted sentence lives.
    */
   breaks: ConfirmedBreak[];
+  /** Local provenance. Hosted publication drops this field. */
+  citations?: ManifestCitations;
+  /** Locally configured test results. Hosted publication drops this field. */
+  workflows?: WorkflowCheck[];
   generatedAt: string;
 };
 
@@ -589,6 +595,7 @@ function confirmedBreaks(report: Report): ConfirmedBreak[] {
 
       for (const reach of blast.reaches) {
         if (!NAMES.has(reach.kind)) continue;
+        if (reach.kind === "endpoint_reference" && reach.endpointMatch !== "exact") continue;
         // A tool-level change meets any reach naming that tool. A parameter
         // change meets only a reach naming that exact parameter, because
         // naming the tool says nothing about which field is passed.
@@ -908,7 +915,7 @@ export async function buildManifestReport(options: ManifestReportOptions): Promi
     options.behaviour,
   );
 
-  return foldReport({
+  const report = foldReport({
     subject: { ecosystem, package: pkg, from: options.from.version, to: options.to.version },
     surfaces: [surface],
     // Nothing was installed, so nothing could be missing. Reporting a dependency
@@ -919,6 +926,11 @@ export async function buildManifestReport(options: ManifestReportOptions): Promi
     ...(options.repo === undefined ? {} : { repo: options.repo }),
     ...(options.usage === undefined ? {} : { usage: options.usage }),
   });
+  report.citations = {
+    before: contractSource(options.from.sources),
+    after: contractSource(options.to.sources),
+  };
+  return report;
 }
 
 /**

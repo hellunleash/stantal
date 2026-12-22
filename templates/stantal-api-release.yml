@@ -1,0 +1,55 @@
+# Copy into .github/workflows/ and set the path to your bundled OpenAPI spec.
+# Commit the initial spec to the base branch. Install Stantal as a pinned dev dependency.
+name: Stantal API release
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stantal-api-release-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  SPEC_PATH: openapi.yaml
+  WORKFLOW_MAP: stantal-workflows.json
+
+jobs:
+  verify:
+    name: Verify API workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Add your spec generation or local API startup here when the test scripts need it.
+      - run: npm run build --if-present
+      - name: Compare the base and candidate, then run affected tests
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          before="$RUNNER_TEMP/stantal-base.yaml"
+          git show "$BASE_SHA:$SPEC_PATH" > "$before"
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          spec_url_path=$(node -p 'process.argv[1].split("/").map(encodeURIComponent).join("/")' "$SPEC_PATH")
+          sources=(--before-source "$repo_url/blob/$BASE_SHA/$spec_url_path")
+          # A generated spec can differ from the file at HEAD. Cite its local
+          # filename in that case, so the link never points to the wrong bytes.
+          if git cat-file -e "HEAD:$SPEC_PATH" && git diff --quiet HEAD -- "$SPEC_PATH"; then
+            sources+=(--after-source "$repo_url/blob/$GITHUB_SHA/$spec_url_path")
+          fi
+          npm exec --no -- stantal manifest "$before" "$SPEC_PATH" \
+            --workflows "$WORKFLOW_MAP" --run-workflows --no-judge \
+            "${sources[@]}" --repo-source "$repo_url/blob/$GITHUB_SHA" \
+            --test-output "$repo_url/actions/runs/$GITHUB_RUN_ID" \
+            --workflow-summary "$GITHUB_STEP_SUMMARY"

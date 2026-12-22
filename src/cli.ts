@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -46,6 +46,7 @@ import { renderPatchFile } from "./patch/emit.js";
 import { planReapply, wireReapply } from "./patch/reapply.js";
 import { canApply } from "./patch/taxonomy.js";
 import { renderHtml } from "./verdict/html.js";
+import { citationHtml, citationText, definitionCitations, escapeHtml, httpUrl } from "./verdict/citations.js";
 import { publishableReport } from "./verdict/publish.js";
 import { AGENTS, agentById } from "./connect/agents.js";
 import { detectAgents, install, installWarnings, runAgent, type DetectedAgent, type InstallResult } from "./connect/install.js";
@@ -70,6 +71,7 @@ import {
 import { doctorPackage, doctorVerdict, type DoctorResult } from "./doctor.js";
 import { doctorSummary, summaryLines, type DoctorSummary } from "./verdict/summary.js";
 import { watchProject, watchSummary } from "./watch.js";
+import { checkWorkflows, renderWorkflowChecks } from "./workflows.js";
 
 /**
  * Rung 1 — the whole product in one command, with nothing installed.
@@ -178,6 +180,15 @@ Options
                         Repeatable. Default: every subpath the package exports.
                         (--surface is the old name for this and still works.)
   --name <label>        manifest: what to call the subject. Default: the filename.
+  --workflows <file>    manifest: map operation IDs to named npm test scripts.
+  --run-workflows       manifest: run the selected scripts in --directory or cwd.
+  --workflow-summary <file>
+                        manifest: append the workflow results as Markdown.
+  --before-source <url> manifest: link to the older contract document.
+  --after-source <url>  manifest: link to the newer contract document.
+  --repo-source <url>   manifest: link to the scanned revision's file root, e.g.
+                        https://github.com/org/repo/blob/<commit>.
+  --test-output <ref>   manifest: cite the workflow test log by path or URL.
   --fields-at <key>     manifest: where a descriptor's fields live, when a
                         document nests them under a wrapper.
   --exclude-when <k=v>  manifest: drop tools whose merged descriptor carries
@@ -478,7 +489,7 @@ function renderAccounting(report: Report): string[] {
   return out.length > 0 ? [...out, ""] : out;
 }
 
-function renderSurface(surface: SurfaceReport): string[] {
+function renderSurface(surface: SurfaceReport, report: Report): string[] {
   const lines: string[] = [];
   const changes = surface.comparison.diff?.changes ?? [];
   const findings = surface.prose.findings;
@@ -503,6 +514,9 @@ function renderSurface(surface: SurfaceReport): string[] {
     const mark = change.breaking ? red("breaking") : dim("change");
     lines.push(`    ${mark}  ${change.rule}  ${change.target}`);
     lines.push(`      ${dim(change.note)}`);
+    for (const citation of definitionCitations(report, surface, change.tool)) {
+      lines.push(`      ${dim(citationText(citation))}`);
+    }
   }
 
   for (const finding of findings) {
@@ -511,6 +525,10 @@ function renderSurface(surface: SurfaceReport): string[] {
     lines.push(`      ${finding.headline}`);
     if (finding.evidence.quote !== null) {
       lines.push(`      ${dim(`evidence: ${truncate(finding.evidence.quote, 90)}`)}`);
+    }
+    if (finding.evidence.location !== null) lines.push(`      ${dim(finding.evidence.location)}`);
+    for (const citation of definitionCitations(report, surface, finding.tool)) {
+      lines.push(`      ${dim(citationText(citation))}`);
     }
   }
 
@@ -525,6 +543,9 @@ function renderSurface(surface: SurfaceReport): string[] {
     lines.push(
       `      ${dim(`before ${ev.before.hits}/${ev.before.runs}  after ${ev.after.hits}/${ev.after.runs}  — "${truncate(ev.intent, 55)}"`)}`,
     );
+    for (const citation of definitionCitations(report, surface, finding.tool)) {
+      lines.push(`      ${dim(citationText(citation))}`);
+    }
   }
 
   // Withheld claims are printed, never dropped. A silent omission would read as
@@ -559,7 +580,7 @@ function renderSurface(surface: SurfaceReport): string[] {
 function renderBreaks(report: Report): string[] {
   if (report.breaks.length === 0) return [];
 
-  const out: string[] = [`  ${red(bold(`BREAKS YOUR CODE in ${report.breaks.length} place(s)`))}`, ""];
+  const out: string[] = [`  ${red(bold(`CHANGES WITH CODE REFERENCES (${report.breaks.length})`))}`, ""];
   for (const item of report.breaks.slice(0, 10)) {
     out.push(`    ${red(item.rule.padEnd(20))} ${item.target}`);
     out.push(`      ${item.evidence}  ${dim(item.detail)}`);
@@ -589,7 +610,7 @@ function render(report: Report): string {
   out.push(...renderBreaks(report));
   out.push(...renderAccounting(report));
 
-  const body = report.surfaces.flatMap(renderSurface);
+  const body = report.surfaces.flatMap((surface) => renderSurface(surface, report));
   if (body.length > 0) out.push(...body);
 
   if (report.missingDependencies.length > 0) {
@@ -1018,10 +1039,10 @@ function verdictHost(values: { publish?: string | undefined }): string | null {
  * product's answer and it has already been printed; losing the exit code over
  * a full disk or a bad path would replace a real result with an unrelated one.
  */
-function writeHtmlVerdict(report: Report, path: string): void {
+function writeHtmlVerdict(report: Report, path: string, json = false): void {
   try {
     writeFileSync(path, renderHtml({ report, generator: `stantal ${ownVersion()}` }), "utf8");
-    process.stdout.write(`  verdict written to ${path}\n\n`);
+    (json ? process.stderr : process.stdout).write(`  verdict written to ${path}\n\n`);
   } catch (error) {
     process.stderr.write(
       `stantal: could not write ${path}: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -1734,6 +1755,14 @@ async function runManifest(
     json?: boolean | undefined;
     name?: string | undefined;
     surface?: string[] | undefined;
+    directory?: string | undefined;
+    workflows?: string | undefined;
+    "run-workflows"?: boolean | undefined;
+    "workflow-summary"?: string | undefined;
+    "before-source"?: string | undefined;
+    "after-source"?: string | undefined;
+    "repo-source"?: string | undefined;
+    "test-output"?: string | undefined;
     html?: string | undefined;
     publish?: string | undefined;
     "fields-at"?: string | undefined;
@@ -1761,7 +1790,7 @@ async function runManifest(
   // across files is ordinary — schemas generated from routes, prose kept where
   // a person edits it — and reading only the first would report real schemas
   // beside descriptions that were never shipped.
-  const sides: Array<{ version: string; sources: Array<{ text: string; origin: string }> }> = [];
+  const sides: Array<{ version: string; sources: Array<{ path: string; text: string; origin: string }> }> = [];
   for (const spec of [beforePath, afterPath]) {
     const paths = spec.split(",").map((p) => p.trim()).filter((p) => p.length > 0);
     if (paths.length === 0) {
@@ -1769,10 +1798,10 @@ async function runManifest(
       return 2;
     }
 
-    const sources: Array<{ text: string; origin: string }> = [];
+    const sources: Array<{ path: string; text: string; origin: string }> = [];
     for (const path of paths) {
       try {
-        sources.push({ text: readFileSync(path, "utf8"), origin: basename(path) });
+        sources.push({ path, text: readFileSync(path, "utf8"), origin: basename(path) });
       } catch (error) {
         // Exit 2, never a verdict. A file we could not open is a gap in the
         // reading, and "clean" would be a claim we have no basis for.
@@ -1797,6 +1826,11 @@ async function runManifest(
   }
 
   try {
+    for (const option of ["before-source", "after-source", "repo-source"] as const) {
+      if (values[option] !== undefined && httpUrl(values[option]) === undefined) {
+        throw new Error(`--${option} requires an HTTP or HTTPS URL without credentials`);
+      }
+    }
     const report = await buildManifestReport({
       from,
       to,
@@ -1809,10 +1843,47 @@ async function runManifest(
       ...(behaviour === undefined ? {} : { behaviour }),
     });
 
-    process.stdout.write(values.json === true ? `${JSON.stringify(report, null, 2)}\n` : render(report));
-    if (values.html !== undefined) writeHtmlVerdict(report, values.html);
+    const surface = report.surfaces[0];
+    const before = from.sources[0];
+    const after = to.sources[0];
+    const run = values["run-workflows"] === true;
+    if (report.citations !== undefined) {
+      const prior = report.citations.before.files[0];
+      const next = report.citations.after.files[0];
+      if (prior !== undefined && values["before-source"] !== undefined) prior.url = values["before-source"];
+      if (next !== undefined && values["after-source"] !== undefined) next.url = values["after-source"];
+      if (values["repo-source"] !== undefined) report.citations.repository = values["repo-source"];
+      const test = values["test-output"];
+      if (test !== undefined) {
+        const url = httpUrl(test);
+        report.citations.testOutput = url === undefined ? { label: `Test output · ${test}` } : { label: "Test output", url };
+      }
+    }
+    if (values.workflows !== undefined) {
+      if (surface === undefined || before === undefined || after === undefined) {
+        throw new Error("could not compare contracts for the workflow check");
+      }
+      report.workflows = checkWorkflows({ mapping: values.workflows, directory: values.directory ?? ".", report, surface, before, after, run });
+    }
+    const workflows = report.workflows;
+    if (values.json === true) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      process.stdout.write(render(report));
+      if (workflows !== undefined) process.stdout.write(`\n${renderWorkflowChecks(workflows)}`);
+    }
+    if (workflows !== undefined && values["workflow-summary"] !== undefined) {
+      const sources = (["before", "after"] as const).flatMap((label) => (
+        report.citations?.[label].files.map(citationHtml) ?? []
+      ));
+      const contract = `\n${escapeHtml(report.headline)}\n\nCompared contracts · ${sources.join(" → ")}\n`;
+      appendFileSync(values["workflow-summary"], `\n${renderWorkflowChecks(workflows, "markdown")}${contract}`);
+    }
+    if (values.html !== undefined) writeHtmlVerdict(report, values.html, values.json);
     const host = verdictHost(values);
     if (host !== null) await publishVerdict(report, host);
+    if (workflows?.some((check) => check.status === "unverified")) return 2;
+    if (run) return workflows?.some((check) => check.status === "failed") ? 1 : 0;
     return exitCodeFor(report.verdict);
   } catch (error) {
     process.stderr.write(`stantal: ${error instanceof Error ? error.message : String(error)}\n`);
@@ -2030,6 +2101,7 @@ async function runAudit(
     repo?: RepoSource | undefined;
     usage?: UsageProfile | undefined;
     out?: string | undefined;
+    judgeDisabled?: boolean | undefined;
   },
   judge: Judge | null,
   behaviour: BehaviourOptions | undefined,
@@ -2047,6 +2119,7 @@ async function runAudit(
     directory,
     registry: pacoteRegistry(),
     judge,
+    ...(values.judgeDisabled === undefined ? {} : { judgeDisabled: values.judgeDisabled }),
     behaviourRequested,
     ...(behaviour === undefined ? {} : { behaviour }),
     ...(values.repo === undefined ? {} : { repo: values.repo }),
@@ -2980,6 +3053,13 @@ export async function main(argv: readonly string[]): Promise<number> {
         replay: { type: "boolean" },
         cache: { type: "string" },
         name: { type: "string" },
+        workflows: { type: "string" },
+        "run-workflows": { type: "boolean" },
+        "workflow-summary": { type: "string" },
+        "before-source": { type: "string" },
+        "after-source": { type: "string" },
+        "repo-source": { type: "string" },
+        "test-output": { type: "string" },
         "fields-at": { type: "string" },
         "exclude-when": { type: "string", multiple: true },
         repo: { type: "string" },
@@ -3029,6 +3109,23 @@ export async function main(argv: readonly string[]): Promise<number> {
   if (values.version) {
     process.stdout.write(`stantal ${ownVersion()}\n`);
     return 0;
+  }
+
+  if (values.workflows !== undefined || values["run-workflows"] || values["workflow-summary"] !== undefined) {
+    if (positionals[0] !== "manifest" || !values.workflows) {
+      process.stderr.write("stantal: workflow options require manifest --workflows <file>\n");
+      return 2;
+    }
+    if (values["run-workflows"] && values.replay) {
+      process.stderr.write("stantal: --run-workflows cannot be combined with --replay because test scripts can use the network\n");
+      return 2;
+    }
+  }
+  if (positionals[0] !== "manifest" && (["before-source", "after-source", "repo-source", "test-output"] as const).some(
+    (key) => values[key] !== undefined,
+  )) {
+    process.stderr.write("stantal: citation options require manifest\n");
+    return 2;
   }
 
   loadDotEnv();
@@ -3193,6 +3290,7 @@ GEMINI_API_KEY). Continuing without Layer 2.
   if (positionals.length === 0 || positionals[0] === "audit") {
     return runAudit(
       {
+        judgeDisabled: values["no-judge"] === true,
         ...(values.json === undefined ? {} : { json: values.json }),
         ...(values.cache === undefined ? {} : { cache: values.cache }),
         ...(values.directory === undefined ? {} : { directory: values.directory }),
@@ -3224,10 +3322,11 @@ GEMINI_API_KEY). Continuing without Layer 2.
   }
 
   if (positionals[0] === "manifest") {
-    // The documents being compared are not the consumer's code, wherever they
-    // happen to be kept.
+    // Input manifests and the mapping name operations by construction.
+    // Exclude them, and any prior generated output, from the code scan.
     const inputs = [positionals[1], positionals[2]]
       .flatMap((spec) => (spec ?? "").split(","))
+      .concat(values.workflows ?? "", values.html ?? "", values["workflow-summary"] ?? "")
       .map((path) => path.trim())
       .filter((path) => path.length > 0)
       .map((path) => relative(resolve(repoArg), resolve(path)).split(sep).join("/"));
