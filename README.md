@@ -62,16 +62,6 @@ exact code references when the scan finds them. Use `--before-source`,
 and artifacts. Omit `--run-workflows` to preview test selection. The check runs
 without a model key.
 
-**Example.** Against Supermemory's v5 contract fixture, its public Codex
-plugin's legacy mode failed memory recall, profile loading, and session
-capture. The hosted-default mode passed all four checks, including feedback.
-The fixture showed which requests failed during the migration. [v5 OpenAPI](https://api.supermemory.ai/v5/openapi) · [Plugin revision](https://github.com/supermemoryai/codex-supermemory/tree/6529e6b6800ee8ffe609d4598c0bb4c844aa5188)
-
-**Want the first check set up for your next release?** The $750 pilot covers
-one release pipeline and up to three workflows you pick. We'll check a real
-change against your examples and leave the tests and CI check in your repo.
-[Request a pilot](https://github.com/hellunleash/stantal/issues/new).
-
 **If you depend on another provider's API**, schedule the same check against
 its published spec and the snapshot you integrated against. The [upstream watch template](templates/stantal-api-watch.yml)
 keeps using that baseline until you update it, so an unresolved change stays

@@ -11,6 +11,12 @@ upgrade needs a full re-run.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-26
+
+### Changed
+
+- Updated the README for the API workflow check. CLI behavior is unchanged.
+
 ## [0.9.0] - 2026-12-22
 
 Stantal can run a release check for the customer workflows that depend on
@@ -876,7 +882,8 @@ These are properties of the tool, not features, and breaking one is a bug:
   `.omit()`, `.partial()` and `.extend()` produce a note carrying a path instead
   of a contract nobody can trust.
 
-[Unreleased]: https://github.com/hellunleash/stantal/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/hellunleash/stantal/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/hellunleash/stantal/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/hellunleash/stantal/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/hellunleash/stantal/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/hellunleash/stantal/compare/v0.6.0...v0.7.0

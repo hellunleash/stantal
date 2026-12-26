@@ -1,6 +1,6 @@
 {
   "name": "stantal",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Check which customer workflows an API release can break. Compare contracts, run affected integration tests, and get evidence in CI.",
   "type": "module",
   "exports": {
